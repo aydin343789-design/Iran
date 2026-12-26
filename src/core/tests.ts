@@ -1,0 +1,857 @@
+import {
+  createChannelKeyPair,
+  createSenderKey,
+  decodeChannelInvite,
+  decodeContactCard,
+  decodeGroupInvite,
+  decodeWirePacket,
+  encodeChannelInvite,
+  encodeContactCard,
+  encodeGroupInvite,
+  encodeWirePacket,
+  generateIdentity,
+  identityToCard,
+  initDoubleRatchet,
+  ratchetDecrypt,
+  sealDirectMessage,
+  sealGroupMessage,
+  signChannelPost,
+  unsealDirectMessage,
+  unsealGroupMessage,
+  verifyChannelPost,
+} from './crypto';
+import { base64UrlToBytes, bytesToBase64Url, bytesToHex, bytesToUtf8, utf8ToBytes } from './encoding';
+import { BTP_MAX_FRAME_BYTES, BtpStreamSession } from './btpFraming';
+import {
+  createSignedDtnBundle,
+  diffBundleInventory,
+  DtnBundleStore,
+  verifyDtnBundle,
+} from './dtnBundle';
+import {
+  computeChannelHash,
+  decodeMeshHeader,
+  encodeMeshHeader,
+  MESH_HEADER_BYTES,
+  MeshFloodRouter,
+  nodeIdToUint32,
+} from './meshRouter';
+import {
+  createEphemeralNostrKeyPair,
+  NOSTR_EPHEMERAL_KIND,
+  signNostrEvent,
+  verifyNostrEvent,
+} from './nostrRelay';
+import {
+  BLE_MAX_CHUNK_BYTES,
+  BleChunkReassembler,
+  splitBleChunks,
+} from './bluetoothMesh';
+import {
+  clearRouteLog,
+  getRouteLog,
+  mapTransportToRoute,
+  recordRouteLog,
+} from './routeLog';
+import { sha256 } from '@noble/hashes/sha2.js';
+import type { Contact, SecurityTestResult } from './types';
+
+function makeContactPair() {
+  const alice = generateIdentity('آلیس');
+  const bob = generateIdentity('باب');
+  const aliceRatchet = initDoubleRatchet(alice, bob.ed25519Public, bob.x25519Public);
+  const bobRatchet = initDoubleRatchet(bob, alice.ed25519Public, alice.x25519Public);
+  const aliceAsContactForBob: Contact = {
+    id: alice.id,
+    displayName: alice.displayName,
+    handle: alice.handle,
+    avatarColor: alice.avatarColor,
+    ed25519Public: alice.ed25519Public,
+    x25519Public: alice.x25519Public,
+    mailboxTag: alice.mailboxTag,
+    verified: true,
+    addedAt: Date.now(),
+    ratchet: bobRatchet,
+  };
+  return { alice, bob, aliceRatchet, aliceAsContactForBob };
+}
+
+export function runAllSecurityTests(): SecurityTestResult[] {
+  const results: SecurityTestResult[] = [];
+
+  // Test 1: Tamper Rejection (Core Protection #1)
+  {
+    const t0 = performance.now();
+    const { alice, bob, aliceRatchet, aliceAsContactForBob } = makeContactPair();
+    const sealed = sealDirectMessage({
+      sender: alice,
+      recipientX25519Pub: bob.x25519Public,
+      ratchet: aliceRatchet,
+      msgId: 't-tamper-1',
+      timestamp: Date.now(),
+      text: 'قرار ساعت ۱۸ میدان انقلاب',
+      transport: 'relay',
+    });
+
+    const env = decodeWirePacket(sealed.wirePacket)!;
+    const ctBytes = base64UrlToBytes(env.ct);
+    const beforeByte = ctBytes[Math.floor(ctBytes.length / 2)];
+    ctBytes[Math.floor(ctBytes.length / 2)] = beforeByte ^ 0x01; // flip exactly 1 bit
+    const afterByte = ctBytes[Math.floor(ctBytes.length / 2)];
+    const tamperedWire = encodeWirePacket({ ...env, ct: bytesToBase64Url(ctBytes) });
+
+    const outcome = unsealDirectMessage({
+      recipient: bob,
+      wireOrEnvelope: tamperedWire,
+      contacts: [aliceAsContactForBob],
+      seenEnvelopeIds: new Set(),
+      transport: 'relay',
+    });
+
+    const passed = !outcome.ok && outcome.code === 'TAMPERED_ENVELOPE';
+    results.push({
+      id: 'tamper-rejection',
+      stage: 'مرحله ۱ · هسته',
+      title: 'دفع پیام دست‌کاری‌شده (ChaCha20-Poly1305 AEAD)',
+      description: 'برعکس کردن دقیقاً ۱ بیت در میانه‌ی متن رمزشده‌ی بسته فرستنده مخفی و بررسی رد خودکار توسط گیرنده.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `طول بسته رمزشده: ${ctBytes.length} بایت`,
+        `بیت دست‌کاری‌شده: 0x${beforeByte.toString(16).padStart(2, '0')} ← 0x${afterByte.toString(16).padStart(2, '0')}`,
+        `نتیجه موتور: ${outcome.ok ? 'خطا! پیام پذیرفته شد' : `${outcome.code} — دور ریخته شد`}`,
+      ],
+    });
+  }
+
+  // Test 2: Unknown Sender Rejection (Core Protection #2)
+  {
+    const t0 = performance.now();
+    const { bob, aliceAsContactForBob } = makeContactPair();
+    const mallory = generateIdentity('ناشناس');
+    const malloryRatchet = initDoubleRatchet(mallory, bob.ed25519Public, bob.x25519Public);
+
+    const sealed = sealDirectMessage({
+      sender: mallory,
+      recipientX25519Pub: bob.x25519Public,
+      ratchet: malloryRatchet,
+      msgId: 't-unknown-1',
+      timestamp: Date.now(),
+      text: 'سلام از یک فرستنده ناشناس',
+      transport: 'nearby',
+    });
+
+    const env = decodeWirePacket(sealed.wirePacket)!;
+    const leaksSender = JSON.stringify(env).includes(mallory.ed25519Public) || JSON.stringify(env).includes(mallory.id);
+
+    const outcome = unsealDirectMessage({
+      recipient: bob,
+      wireOrEnvelope: sealed.wirePacket,
+      contacts: [aliceAsContactForBob], // Mallory is NOT in Bob's contacts
+      seenEnvelopeIds: new Set(),
+      transport: 'nearby',
+    });
+
+    const passed = !leaksSender && !outcome.ok && outcome.code === 'UNKNOWN_SENDER';
+    results.push({
+      id: 'unknown-sender',
+      stage: 'مرحله ۱ · هسته',
+      title: 'دفع فرستنده ناشناس و پنهان‌سازی هویت (Sealed Sender)',
+      description: 'تضمین اینکه روی بسته بیرونی هیچ نشانی از فرستنده نیست و پس از باز شدن نیز پیام غیرمخاطبان دور ریخته می‌شود.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `نشت هویت روی لایه رله/شبکه: ${leaksSender ? 'ناموفق' : 'صفر (کاملاً مخفی)'}`,
+        `کلید موقت یک‌بارمصرف: ${env.ep?.slice(0, 18)}…`,
+        `نتیجه موتور: ${outcome.ok ? 'خطا! پیام پذیرفته شد' : `${outcome.code} — دور ریخته شد`}`,
+      ],
+    });
+  }
+
+  // Test 3: Replay Attack Protection (Core Protection #3)
+  {
+    const t0 = performance.now();
+    const { alice, bob, aliceRatchet, aliceAsContactForBob } = makeContactPair();
+    const seen = new Set<string>();
+
+    const sealed = sealDirectMessage({
+      sender: alice,
+      recipientX25519Pub: bob.x25519Public,
+      ratchet: aliceRatchet,
+      msgId: 't-replay-1',
+      timestamp: Date.now(),
+      text: 'تأیید انتقال کلید جلسه',
+      transport: 'relay',
+    });
+
+    const first = unsealDirectMessage({
+      recipient: bob,
+      wireOrEnvelope: sealed.wirePacket,
+      contacts: [aliceAsContactForBob],
+      seenEnvelopeIds: seen,
+      transport: 'relay',
+    });
+    if (first.ok) {
+      seen.add(first.data.envelopeId);
+    }
+
+    const second = unsealDirectMessage({
+      recipient: bob,
+      wireOrEnvelope: sealed.wirePacket,
+      contacts: first.ok
+        ? [{ ...aliceAsContactForBob, ratchet: first.data.nextRatchet }]
+        : [aliceAsContactForBob],
+      seenEnvelopeIds: seen,
+      transport: 'relay',
+    });
+
+    const passed = first.ok && !second.ok && second.code === 'REPLAY_ATTACK';
+    results.push({
+      id: 'replay-protection',
+      stage: 'مرحله ۱ · هسته',
+      title: 'دفع حمله تکرار (Replay Guard)',
+      description: 'تحویل موفق بسته معتبر در بار اول و رد فوری هنگام تزریق مجدد دقیقاً همان بایت‌ها.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `شناسه یکتای بسته: ${sealed.envelope.id}`,
+        `تلاش اول: ${first.ok ? `موفق («${first.data.text}»)` : first.code}`,
+        `تلاش دوم (تکراری): ${second.ok ? 'خطا! دوباره پذیرفته شد' : `${second.code} — دور ریخته شد`}`,
+      ],
+    });
+  }
+
+  // Test 4: Double Ratchet Forward Secrecy
+  {
+    const t0 = performance.now();
+    const { alice, bob, aliceRatchet, aliceAsContactForBob } = makeContactPair();
+    const m1 = sealDirectMessage({
+      sender: alice,
+      recipientX25519Pub: bob.x25519Public,
+      ratchet: aliceRatchet,
+      msgId: 't-dr-1',
+      timestamp: Date.now(),
+      text: 'سلام همیشگی',
+      transport: 'nearby',
+    });
+    const m2 = sealDirectMessage({
+      sender: alice,
+      recipientX25519Pub: bob.x25519Public,
+      ratchet: m1.nextRatchet,
+      msgId: 't-dr-2',
+      timestamp: Date.now() + 1000,
+      text: 'سلام همیشگی', // identical plaintext
+      transport: 'nearby',
+      rotateDhBeforeSend: true,
+    });
+
+    const seen = new Set<string>();
+    const r1 = unsealDirectMessage({
+      recipient: bob,
+      wireOrEnvelope: m1.wirePacket,
+      contacts: [aliceAsContactForBob],
+      seenEnvelopeIds: seen,
+      transport: 'nearby',
+    });
+    let oldKeyBlocked = false;
+    if (r1.ok) {
+      seen.add(r1.data.envelopeId);
+      const r2 = unsealDirectMessage({
+        recipient: bob,
+        wireOrEnvelope: m2.wirePacket,
+        contacts: [{ ...aliceAsContactForBob, ratchet: r1.data.nextRatchet }],
+        seenEnvelopeIds: seen,
+        transport: 'nearby',
+      });
+      if (r2.ok) {
+        // Attempt to decrypt message #1 again using advanced DH ratchet state
+        try {
+          ratchetDecrypt(
+            r2.data.nextRatchet,
+            { dh: aliceRatchet.dhSendPub, n: 0, pn: 0 },
+            m1.envelope.n,
+            m1.envelope.ct,
+            utf8ToBytes('dm-in')
+          );
+          oldKeyBlocked = false;
+        } catch {
+          oldKeyBlocked = true;
+        }
+      }
+    }
+
+    const keysDiffer = m1.messageKeyHexPreview !== m2.messageKeyHexPreview;
+    const cipherDiffers = m1.envelope.ct !== m2.envelope.ct;
+    const passed = keysDiffer && cipherDiffers && oldKeyBlocked;
+
+    results.push({
+      id: 'double-ratchet',
+      stage: 'مرحله ۲ · Ratchet',
+      title: 'امنیت پیش‌رو و چرخش کلید Double Ratchet',
+      description: 'ارسال دو پیام با متن دقیقاً یکسان، تأیید یک‌بارمصرف بودن کلید پیام، DH step و غیرقابل‌بازگشایی بودن پیام قبلی با وضعیت جدید.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `کلید پیام ۱: ${m1.messageKeyHexPreview}… (DH ${m1.proof.dhPubShort})`,
+        `کلید پیام ۲: ${m2.messageKeyHexPreview}… (DH ${m2.proof.dhPubShort})`,
+        `بازگشایی پیام قدیمی با کلید جدید: ${oldKeyBlocked ? 'مسدود (Forward Secrecy برقرار)' : 'ناموفق'}`,
+      ],
+    });
+  }
+
+  // Test 5: Group Sender Keys & Re-keying after member removal
+  {
+    const t0 = performance.now();
+    const admin = generateIdentity('مدیر گروه');
+    const groupId = 'grp-test-1';
+    const keyV1 = createSenderKey(admin.displayName, 1);
+
+    const beforeRotate = sealGroupMessage({
+      groupId,
+      senderKey: keyV1,
+      sender: admin,
+      msgId: 'g-1',
+      timestamp: Date.now(),
+      text: 'پیام قبل از چرخش کلید',
+      transport: 'mesh',
+    });
+    const memberReadsV1 = unsealGroupMessage({
+      groupId,
+      senderKey: keyV1,
+      wireOrEnvelope: beforeRotate.wirePacket,
+      seenEnvelopeIds: new Set(),
+      transport: 'mesh',
+    });
+
+    const keyV2 = createSenderKey(admin.displayName, 2); // rotated after removing ex-member
+    const afterRotate = sealGroupMessage({
+      groupId,
+      senderKey: keyV2,
+      sender: admin,
+      msgId: 'g-2',
+      timestamp: Date.now() + 500,
+      text: 'پیام محرمانه بعد از حذف عضو',
+      transport: 'mesh',
+    });
+    const exMemberReadsV2 = unsealGroupMessage({
+      groupId,
+      senderKey: keyV1,
+      wireOrEnvelope: afterRotate.wirePacket,
+      seenEnvelopeIds: new Set(),
+      transport: 'mesh',
+    });
+    const activeMemberReadsV2 = unsealGroupMessage({
+      groupId,
+      senderKey: keyV2,
+      wireOrEnvelope: afterRotate.wirePacket,
+      seenEnvelopeIds: new Set(),
+      transport: 'mesh',
+    });
+
+    const passed = memberReadsV1.ok && activeMemberReadsV2.ok && !exMemberReadsV2.ok;
+    results.push({
+      id: 'sender-keys',
+      stage: 'مرحله ۳ · گروه',
+      title: 'کلید گروهی (Sender Keys) و قطع دسترسی عضو حذف‌شده',
+      description: 'پس از چرخش Sender Key از نسخه ۱ به ۲، عضو فعلی پیام را می‌خواند اما کلید قدیمی فوراً رد می‌شود.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `نسخه ۱ (${keyV1.keyId}): ${memberReadsV1.ok ? 'بازگشایی موفق' : 'خطا'}`,
+        `نسخه ۲ (${keyV2.keyId}) برای عضو جدید: ${activeMemberReadsV2.ok ? 'بازگشایی موفق' : 'خطا'}`,
+        `کلید قدیمی روی پیام جدید: ${exMemberReadsV2.ok ? 'خطا!' : `${exMemberReadsV2.code} — مسدود شد`}`,
+      ],
+    });
+  }
+
+  // Test 6: Channel Ed25519 Publisher Signature Verification
+  {
+    const t0 = performance.now();
+    const channel = createChannelKeyPair();
+    const signed = signChannelPost({
+      channelId: channel.channelId,
+      channelPubKey: channel.publicKey,
+      channelPrivKey: channel.privateKey,
+      msgId: 'ch-1',
+      timestamp: Date.now(),
+      text: 'نسخه جدید گره بدون سرور منتشر شد.',
+      transport: 'relay',
+    });
+
+    const verifiedValid = verifyChannelPost({
+      expectedPubKey: channel.publicKey,
+      wireOrEnvelope: signed.wirePacket,
+      seenEnvelopeIds: new Set(),
+      transport: 'relay',
+    });
+
+    // Forge altered payload using same signature
+    const env = decodeWirePacket(signed.wirePacket)!;
+    const forgedBody = bytesToBase64Url(
+      utf8ToBytes(
+        JSON.stringify({
+          channelId: channel.channelId,
+          msgId: 'ch-1',
+          ts: Date.now(),
+          text: 'پیام جعلی تزریق‌شده توسط رله خرابکار!',
+        })
+      )
+    );
+    const verifiedForged = verifyChannelPost({
+      expectedPubKey: channel.publicKey,
+      wireOrEnvelope: encodeWirePacket({ ...env, ct: forgedBody }),
+      seenEnvelopeIds: new Set(),
+      transport: 'relay',
+    });
+
+    const passed = verifiedValid.ok && !verifiedForged.ok;
+    results.push({
+      id: 'channel-signature',
+      stage: 'مرحله ۴ · کانال',
+      title: 'امضای دیجیتال ناشر کانال (Ed25519)',
+      description: 'تأیید صحت پست امضاشده‌ی ناشر توسط مشترک و رد فوری پستی که رله متن آن را تغییر داده است.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `کلید عمومی کانال: ${bytesToHex(base64UrlToBytes(channel.publicKey), 10)}…`,
+        `پست امضاشده اصلی: ${verifiedValid.ok ? 'امضا تأیید شد' : 'خطا'}`,
+        `پست دست‌کاری‌شده رله: ${verifiedForged.ok ? 'خطا! پذیرفته شد' : `${verifiedForged.code} — رد شد`}`,
+      ],
+    });
+  }
+
+  // Avatar sharing regression: avatars must survive all invite/card codecs.
+  {
+    const t0 = performance.now();
+    const avatarUrl = 'data:image/jpeg;base64,' + 'A'.repeat(96);
+    const identity = generateIdentity('عکس‌آزمایی');
+    const profile = decodeContactCard(encodeContactCard({ ...identityToCard(identity), avatarUrl }));
+    const group = decodeGroupInvite(encodeGroupInvite({
+      v: 1, kind: 'group-invite', groupId: 'grp-123456789abc', title: 'گروه آزمایشی',
+      avatarColor: '#123456', avatarUrl, senderKey: createSenderKey('آزمایش'), members: [],
+    }));
+    const channelKeys = createChannelKeyPair();
+    const channel = decodeChannelInvite(encodeChannelInvite({
+      v: 1, kind: 'channel-invite', channelId: channelKeys.channelId, title: 'کانال آزمایشی',
+      avatarColor: '#123456', avatarUrl, channelPubKey: channelKeys.publicKey,
+      estimatedSubscribers: 1,
+    }));
+    const passed = profile?.avatarUrl === avatarUrl && group?.avatarUrl === avatarUrl && channel?.avatarUrl === avatarUrl;
+    results.push({
+      id: 'avatar-invite-codecs',
+      stage: 'مرحله ۵ · اشتراک‌گذاری',
+      title: 'انتقال عکس پروفایل و گروه/کانال',
+      description: 'کدک‌های کارت مخاطب و دعوت گروه و کانال باید عکسِ محدودشده را بدون حذف به گیرنده برسانند.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `پروفایل: ${profile?.avatarUrl === avatarUrl ? 'عکس حفظ شد' : 'عکس گم شد'}`,
+        `گروه: ${group?.avatarUrl === avatarUrl ? 'عکس حفظ شد' : 'عکس گم شد'}`,
+        `کانال: ${channel?.avatarUrl === avatarUrl ? 'عکس حفظ شد' : 'عکس گم شد'}`,
+      ],
+    });
+  }
+
+  // Test 8: Briar BTP-inspired 1,024-byte Encrypted Stream Framing & Key Rotation
+  {
+    const t0 = performance.now();
+    const alice = generateIdentity('آلیس');
+    const bob = generateIdentity('باب');
+    const aliceBtp = BtpStreamSession.fromX25519({
+      myX25519Private: base64UrlToBytes(alice.x25519Private),
+      peerX25519Public: base64UrlToBytes(bob.x25519Public),
+      isInitiator: true,
+      rotateEveryFrames: 4,
+    });
+    const bobBtp = BtpStreamSession.fromX25519({
+      myX25519Private: base64UrlToBytes(bob.x25519Private),
+      peerX25519Public: base64UrlToBytes(alice.x25519Public),
+      isInitiator: false,
+      rotateEveryFrames: 4,
+    });
+
+    const largeText = 'ایران — قاب‌بندی جریانی امن BTP با حداکثر طول ۱۰۲۴ بایت. '.repeat(48);
+    const largeBytes = utf8ToBytes(largeText);
+    const frames = aliceBtp.encodeStream(largeBytes, true);
+    const allBounded = frames.every((f) => f.length <= BTP_MAX_FRAME_BYTES);
+    const reassembled = bobBtp.decodeStream(frames);
+    const okReassembly = Boolean(reassembled && bytesToUtf8(reassembled) === largeText);
+
+    // Replay attack must be rejected
+    const replayed = bobBtp.decodeFrame(frames[0]);
+
+    // Tampered frame must be rejected
+    const freshFrame = aliceBtp.encodeFrame(utf8ToBytes('تست دستکاری'));
+    const tampered = freshFrame.slice();
+    tampered[tampered.length - 1] ^= 0xff;
+    const tamperedResult = bobBtp.decodeFrame(tampered);
+
+    // Epoch rotation must still decrypt cleanly on receiver
+    const newEpoch = aliceBtp.rotateKey();
+    const afterRotate = aliceBtp.encodeFrame(utf8ToBytes('پس از چرخش کلید'));
+    const decodedAfterRotate = bobBtp.decodeFrame(afterRotate);
+
+    const passed =
+      frames.length >= 2 &&
+      allBounded &&
+      okReassembly &&
+      replayed === null &&
+      tamperedResult === null &&
+      decodedAfterRotate !== null &&
+      decodedAfterRotate.epoch === newEpoch;
+
+    aliceBtp.destroy();
+    bobBtp.destroy();
+
+    results.push({
+      id: 'briar-btp-framing',
+      stage: 'مرحله ۶ · Briar BTP',
+      title: 'قاب‌بندی جریانی BTP، سقف ۱۰۲۴ بایت و چرخش کلید',
+      description: 'برش پیام بلند به قاب‌های رمزنگاری‌شده ≤۱۰۲۴ بایت با ChaCha20-Poly1305، رد بازپخش، رد دست‌کاری و چرخش دوره کلید.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `تعداد قاب‌های ساخته‌شده: ${frames.length} (سقف مجاز: ${BTP_MAX_FRAME_BYTES} بایت — ${allBounded ? 'رعایت شد' : 'نقض شد'})`,
+        `بازسازی کامل پیام: ${okReassembly ? 'موفق' : 'خطا'}`,
+        `بازپخش قاب تکراری: ${replayed === null ? 'رد شد' : 'خطا! پذیرفته شد'}`,
+        `قاب دست‌کاری‌شده: ${tamperedResult === null ? 'رد شد' : 'خطا! پذیرفته شد'}`,
+        `چرخش دوره کلید (Epoch ${newEpoch}): ${decodedAfterRotate ? 'موفق' : 'خطا'}`,
+      ],
+    });
+  }
+
+  // Test 9: Serval Rhizome-inspired Signed DTN Bundle Manifest & Anti-Entropy Diff
+  {
+    const t0 = performance.now();
+    const alice = generateIdentity('آلیس');
+    const store = new DtnBundleStore(50);
+
+    const v1 = createSignedDtnBundle({
+      identity: alice,
+      logicalName: 'post-42',
+      service: 'meshms',
+      payload: utf8ToBytes('بستهٔ نسخه یک'),
+      version: 1,
+      priority: 2,
+    });
+    const v2 = createSignedDtnBundle({
+      identity: alice,
+      logicalName: 'post-42',
+      service: 'meshms',
+      payload: utf8ToBytes('بستهٔ نسخه دو به‌روزشده'),
+      version: 2,
+      priority: 2,
+    });
+
+    const addV2 = store.put(v2);
+    const addDowngrade = store.put(v1); // Must reject stale version downgrade
+
+    // Tampered payload must fail SHA-256 + manifest check
+    const corruptedPayload = v2.payload.slice();
+    corruptedPayload[0] ^= 0xaa;
+    const corruptedCheck = verifyDtnBundle({ manifest: v2.manifest, payload: corruptedPayload });
+
+    // Anti-entropy inventory diff should detect newer remote version
+    const localMap = new Map([[v2.manifest.id, { version: 2, expiresAt: v2.manifest.expiresAt }]]);
+    const wanted = diffBundleInventory(localMap, [
+      { id: v2.manifest.id, version: 3, service: 'meshms', size: 12, expiresAt: v2.manifest.expiresAt },
+      { id: v2.manifest.id, version: 2, service: 'meshms', size: 12, expiresAt: v2.manifest.expiresAt },
+    ]);
+
+    const passed =
+      addV2.accepted &&
+      !addDowngrade.accepted &&
+      !corruptedCheck.ok &&
+      wanted.length === 1 &&
+      wanted[0] === v2.manifest.id;
+
+    results.push({
+      id: 'serval-rhizome-dtn',
+      stage: 'مرحله ۷ · Serval DTN',
+      title: 'مانیفست امضاشدهٔ DTN و همگام‌سازی ضدآنتروپی',
+      description: 'امضای Ed25519 مانیفست بسته، بررسی هش SHA-256 محتوا، جلوگیری از بازگشت نسخه و تشخیص بسته‌های جدیدتر بین دو گره.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `BID ۲۵۶ بیتی: ${v2.manifest.id.slice(0, 16)}…`,
+        `ثبت نسخه ۲: ${addV2.accepted ? 'پذیرفته شد' : 'خطا'} · رد بازگشت به نسخه ۱: ${!addDowngrade.accepted ? addDowngrade.reason : 'خطا'}`,
+        `بررسی محتوای دست‌کاری‌شده: ${!corruptedCheck.ok ? corruptedCheck.reason : 'خطا'}`,
+        `تفاوت موجودی (Anti-Entropy): ${wanted.length === 1 ? 'نسخه ۳ شناسایی شد' : 'خطا'}`,
+      ],
+    });
+  }
+
+  // Test 10: Meshtastic-inspired 16-Byte Header, Hop-Limit Flooding & Duplicate Suppression
+  {
+    const t0 = performance.now();
+    const alice = generateIdentity('آلیس');
+    const relayRouter = new MeshFloodRouter('bb001122');
+    const originAddr = nodeIdToUint32(alice.id);
+
+    const header = {
+      destinationId: 0xffffffff,
+      senderId: originAddr,
+      packetId: 0x1234abcd,
+      hopLimit: 3,
+      hopStart: 3,
+      wantAck: true,
+      viaRelay: false,
+      channelHash: computeChannelHash('pasargad-mesh'),
+      nextHop: 0,
+      relayNode: originAddr & 0xff,
+    };
+
+    const encoded = encodeMeshHeader(header);
+    const decoded = decodeMeshHeader(encoded);
+    const firstPass = decoded ? relayRouter.processIncoming(decoded, 'webrtc-btp', 'آلیس') : null;
+    const duplicatePass = decoded ? relayRouter.processIncoming(decoded, 'ws-relay', 'آلیس') : null;
+    const zeroHopPass = decoded
+      ? relayRouter.processIncoming({ ...decoded, packetId: decoded.packetId + 1, hopLimit: 0 }, 'mqtt')
+      : null;
+
+    const passed =
+      encoded.length === MESH_HEADER_BYTES &&
+      decoded !== null &&
+      decoded.packetId === header.packetId &&
+      firstPass?.action === 'deliver_and_forward' &&
+      firstPass.updatedHeader?.hopLimit === 2 &&
+      duplicatePass?.action === 'drop_duplicate' &&
+      zeroHopPass?.action === 'deliver_only';
+
+    results.push({
+      id: 'meshtastic-flood-router',
+      stage: 'مرحله ۸ · Meshtastic',
+      title: 'سربرگ ۱۶ بایتی، سقف جهش و جلوگیری از طوفان بسته',
+      description: 'کدگذاری دودویی سربرگ ۱۶ بایتی، کاهش hopLimit، توقف بازپخش در hop=0 و حذف بسته‌های تکراری (senderId, packetId).',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `طول سربرگ دودویی: ${encoded.length} بایت`,
+        `عبور اول: ${firstPass?.action} · hopLimit بعدی: ${firstPass?.updatedHeader?.hopLimit}`,
+        `بسته تکراری از مسیر دوم: ${duplicatePass?.action === 'drop_duplicate' ? 'حذف شد' : 'خطا'}`,
+        `بسته با hopLimit=0: ${zeroHopPass?.action === 'deliver_only' ? 'فقط تحویل محلی (بدون بازپخش)' : 'خطا'}`,
+      ],
+    });
+  }
+
+  // Test 11: Zemzeme / Bitchat-inspired Nostr NIP-01 Ephemeral Schnorr Relay Events
+  {
+    const t0 = performance.now();
+    const keys = createEphemeralNostrKeyPair();
+    const ev = signNostrEvent({
+      privateKeyHex: keys.privateKeyHex,
+      mailboxTag: 'deadbeefcafebabe',
+      ciphertextPayload: 'GEREH1:blinded-e2ee-test-payload',
+      kind: NOSTR_EPHEMERAL_KIND,
+    });
+
+    const validOk = verifyNostrEvent(ev);
+    const tamperedContentOk = verifyNostrEvent({ ...ev, content: 'GEREH1:tampered' });
+    const tamperedSigBytes = ev.sig.slice(0, -2) + (ev.sig.endsWith('00') ? 'ff' : '00');
+    const tamperedSigOk = verifyNostrEvent({ ...ev, sig: tamperedSigBytes });
+
+    const passed = validOk && !tamperedContentOk && !tamperedSigOk && ev.kind === NOSTR_EPHEMERAL_KIND;
+
+    results.push({
+      id: 'zemzeme-nostr-nip01',
+      stage: 'مرحله ۹ · Zemzeme / Nostr',
+      title: 'رویداد موقت Nostr (NIP-01) با امضای Schnorr secp256k1',
+      description: 'ساخت کلید یک‌بارمصرف ناشناس، محاسبه ID استاندارد NIP-01، امضای BIP-340 Schnorr و رد رویدادهای دست‌کاری‌شده.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `کلید عمومی موقت (secp256k1): ${ev.pubkey.slice(0, 16)}…`,
+        `kind موقت: ${ev.kind} · برچسب کور صندوق: t=${ev.tags[0][1]}`,
+        `اعتبارسنجی رویداد اصلی: ${validOk ? 'موفق' : 'خطا'}`,
+        `رد تغییر متن: ${!tamperedContentOk ? 'رد شد' : 'خطا'} · رد تغییر امضا: ${!tamperedSigOk ? 'رد شد' : 'خطا'}`,
+      ],
+    });
+  }
+
+  // Test 12: Offline Encrypted File Transfer (BTP <= 1024B + SHA-256 + DTN Bundle)
+  {
+    const t0 = performance.now();
+    const alice = generateIdentity('آلیس');
+    const bob = generateIdentity('باب');
+    const senderBtp = BtpStreamSession.fromX25519({
+      myX25519Private: base64UrlToBytes(alice.x25519Private),
+      peerX25519Public: base64UrlToBytes(bob.x25519Public),
+      isInitiator: true,
+      rotateEveryFrames: 8,
+    });
+    const receiverBtp = BtpStreamSession.fromX25519({
+      myX25519Private: base64UrlToBytes(bob.x25519Private),
+      peerX25519Public: base64UrlToBytes(alice.x25519Public),
+      isInitiator: false,
+      rotateEveryFrames: 8,
+    });
+
+    // Deterministic synthetic binary file payload (3,500 bytes)
+    const fileBytes = new Uint8Array(3500);
+    for (let i = 0; i < fileBytes.length; i++) fileBytes[i] = (i * 37 + 13) & 0xff;
+    const expectedHash = bytesToHex(sha256(fileBytes), 32);
+
+    const encryptedFrames = senderBtp.encodeStream(fileBytes, true);
+    const allWithinBtpLimit = encryptedFrames.every((f) => f.length <= BTP_MAX_FRAME_BYTES);
+    const restoredFile = receiverBtp.decodeStream(encryptedFrames);
+    const restoredHash = restoredFile ? bytesToHex(sha256(restoredFile), 32) : '';
+
+    // Also seal the file inside a signed Serval DTN bundle for offline store-and-forward
+    const dtnBundle = createSignedDtnBundle({
+      identity: alice,
+      logicalName: 'offline-file-01.bin',
+      service: 'asset',
+      payload: fileBytes,
+      version: 1,
+      priority: 1,
+    });
+    const dtnValid = verifyDtnBundle(dtnBundle);
+    const corrupted = fileBytes.slice();
+    corrupted[123] ^= 0x01;
+    const dtnCorrupted = verifyDtnBundle({ manifest: dtnBundle.manifest, payload: corrupted });
+
+    senderBtp.destroy();
+    receiverBtp.destroy();
+
+    const passed =
+      allWithinBtpLimit &&
+      encryptedFrames.length >= 4 &&
+      restoredFile !== null &&
+      restoredFile.length === fileBytes.length &&
+      restoredHash === expectedHash &&
+      dtnValid.ok &&
+      !dtnCorrupted.ok;
+
+    results.push({
+      id: 'offline-file-btp-dtn',
+      stage: 'مرحله ۱۰ · فایل آفلاین',
+      title: 'رمزنگاری، تکه‌تکه‌کردن و بازسازی فایل آفلاین (BTP + DTN)',
+      description: 'انتقال فایل باینری ۳.۵ کیلوبایتی به‌صورت قاب‌های رمزنگاری‌شده ≤۱۰۲۴ بایت با بررسی هش SHA-256 و بسته‌بندی امضاشده DTN.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `تعداد قاب‌های رمزنگاری‌شده فایل: ${encryptedFrames.length} (سقف ${BTP_MAX_FRAME_BYTES} بایت)`,
+        `تطابق هش SHA-256 فایل بازسازی‌شده: ${restoredHash === expectedHash ? 'دقیقاً یکسان' : 'عدم تطابق'}`,
+        `بسته امضاشده DTN: ${dtnValid.ok ? 'معتبر' : 'خطا'} · رد فایل دست‌کاری‌شده: ${!dtnCorrupted.ok ? dtnCorrupted.reason : 'خطا'}`,
+      ],
+    });
+  }
+
+  // Test 13: Bluetooth LE GATT MTU-Safe 180-Byte Chunk Splitting & Out-of-Order Reassembly
+  {
+    const t0 = performance.now();
+    const { alice, bob, aliceRatchet } = makeContactPair();
+    const sealed = sealDirectMessage({
+      sender: alice,
+      recipientX25519Pub: bob.x25519Public,
+      ratchet: aliceRatchet,
+      msgId: 't-ble-1',
+      timestamp: Date.now(),
+      text: 'پیام رمزنگاری‌شده‌ی آزمایشی از طریق بلوتوث کم‌مصرف (BLE GATT) با بیش از یک بسته MTU '.repeat(5),
+      transport: 'mesh',
+    });
+
+    const wireBytes = utf8ToBytes(sealed.wirePacket);
+    const chunks = splitBleChunks(wireBytes, 0x20260401);
+    const allMtuSafe = chunks.every((c) => c.length <= BLE_MAX_CHUNK_BYTES);
+
+    // Deliver chunks intentionally out of order (reverse) to verify reassembler
+    const reassembler = new BleChunkReassembler();
+    let recovered: Uint8Array | null = null;
+    for (let i = chunks.length - 1; i >= 0; i--) {
+      const maybe = reassembler.push(chunks[i]);
+      if (maybe) recovered = maybe;
+    }
+
+    const oversizedRejected = reassembler.push(new Uint8Array(BLE_MAX_CHUNK_BYTES + 1)) === null;
+    const recoveredWire = recovered ? bytesToUtf8(recovered) : '';
+    const passed =
+      chunks.length >= 2 &&
+      allMtuSafe &&
+      recoveredWire === sealed.wirePacket &&
+      oversizedRejected;
+
+    results.push({
+      id: 'ble-gatt-chunking',
+      stage: 'مرحله ۱۱ · بلوتوث BLE',
+      title: 'قاب‌بندی ۱۸۰ بایتی BLE GATT و بازسازی غیرترتیبی',
+      description: 'برش بسته رمزنگاری‌شده GEREH1 به قاب‌های ایمن برای MTU بلوتوث، دریافت خارج از ترتیب، بازسازی بایت‌به‌بایت و رد قاب بزرگ‌تر از حد مجاز.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `حجم بسته رمزشده: ${wireBytes.length} بایت → ${chunks.length} قاب BLE (سقف ${BLE_MAX_CHUNK_BYTES} بایت)`,
+        `بازسازی پس از دریافت معکوس: ${recoveredWire === sealed.wirePacket ? 'دقیقاً مطابق اصل' : 'خطا'}`,
+        `رد قاب بزرگ‌تر از MTU: ${oversizedRejected ? 'رد شد' : 'خطا'}`,
+      ],
+    });
+  }
+
+  // Test 14: Route Logger Accuracy & Transport Mapping
+  {
+    const t0 = performance.now();
+    clearRouteLog();
+    const mappedOk =
+      mapTransportToRoute('mesh') === 'wifi-lan' &&
+      mapTransportToRoute('bluetooth') === 'bluetooth' &&
+      mapTransportToRoute('worker') === 'worker' &&
+      mapTransportToRoute('nostr') === 'nostr' &&
+      mapTransportToRoute('ws-relay') === 'ws-relay' &&
+      mapTransportToRoute('dtn') === 'dtn' &&
+      mapTransportToRoute('nearby') === 'broadcast' &&
+      mapTransportToRoute('manual') === 'manual' &&
+      mapTransportToRoute('relay') === 'mqtt';
+
+    recordRouteLog({
+      direction: 'send',
+      route: 'wifi-lan',
+      outcome: 'relayed',
+      envelopeId: 'env-test-wifi-001',
+      chatTitle: 'آلیس',
+      payloadKind: 'file',
+      sizeBytes: 1024,
+      cipher: 'BTP ChaCha20-Poly1305',
+    });
+    recordRouteLog({
+      direction: 'send',
+      route: 'worker',
+      outcome: 'delivered',
+      envelopeId: 'env-test-worker-002',
+      chatTitle: 'باب',
+      payloadKind: 'text',
+      sizeBytes: 312,
+      cipher: 'ChaCha20-Poly1305',
+    });
+    recordRouteLog({
+      direction: 'receive',
+      route: 'bluetooth',
+      outcome: 'delivered',
+      envelopeId: 'env-test-ble-003',
+      chatTitle: 'آلیس',
+      payloadKind: 'text',
+      sizeBytes: 420,
+      cipher: 'BLE GATT + Double Ratchet',
+    });
+
+    const entries = getRouteLog();
+    const latestFirst = entries.length === 3 && entries[0].route === 'bluetooth' && entries[1].route === 'worker' && entries[2].route === 'wifi-lan';
+    clearRouteLog();
+    const clearedOk = getRouteLog().length === 0;
+
+    const passed = mappedOk && latestFirst && clearedOk;
+    results.push({
+      id: 'route-log-accuracy',
+      stage: 'مرحله ۱۲ · لاگ مسیر',
+      title: 'ثبت دقیق مسیرهای ارسال و دریافت (رله، ورکر، آفلاین)',
+      description: 'تطابق نگاشت مسیرها، ثبت جهت و وضعیت تحویل برای وای‌فای/ورکر/بلوتوث و ترتیب زمانی جدیدترین به قدیمی‌ترین.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `نگاشت دقیق ۹ مسیر ارتباطی: ${mappedOk ? 'موفق' : 'خطا'}`,
+        `ثبت و ترتیب معکوس زمانی (۳ ورودی): ${latestFirst ? 'موفق' : 'خطا'}`,
+        `پاک‌سازی کامل گزارش: ${clearedOk ? 'موفق' : 'خطا'}`,
+      ],
+    });
+  }
+
+  return results;
+}

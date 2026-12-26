@@ -1,0 +1,6 @@
+{
+  "name": "پاسارگاد — پیام‌رسان رمزنگاری‌شده و شبکهٔ مش",
+  "description": "نسخهٔ ارتقایافتهٔ پیام‌رسان پاسارگاد با لایهٔ انتقال Nostr (الهام‌گرفته از Zemzeme/Bitchat)، قاب‌بندی جریانی BTP (الهام‌گرفته از Briar)، بسته‌های DTN و مانیفست امضاشده (الهام‌گرفته از Serval Rhizome)، مسیریابی چندجهشه و Traceroute (الهام‌گرفته از Meshtastic) و رمزنگاری سرتاسری واقعی Double Ratchet.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
