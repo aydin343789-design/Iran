@@ -3,6 +3,7 @@ import express, { type Request, type Response } from 'express';
 import http from 'http';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI } from '@google/genai';
@@ -14,6 +15,10 @@ import {
   type PublicTelegramPost,
 } from './src/server/telegramPublic.ts';
 import { BOT_BASE, METHOD_RE, TOKEN_RE } from './src/server/botRelay.ts';
+import {
+  PersistentRelayDb,
+  type PersistedRelayBundle,
+} from './src/server/relayDb.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -91,55 +96,54 @@ async function syncConnectChannel(usernameInput: string) {
 }
 
 // ---------------------------------------------------------------------------
-// Real-time Blind Mesh / DTN / Nostr Ephemeral Relay Server (/ws/mesh)
-// Zero plaintext stored — relays only opaque ciphertext envelopes, signed
-// DTN manifests, Meshtastic-header packets (with hopLimit), and NIP-01 events.
+// Persistent SQLite Blind Mesh / DTN / Nostr Relay Server (/ws/mesh)
+// Zero plaintext stored — relays only opaque ciphertext envelopes, Ed25519-
+// signed DTN manifests, Meshtastic-header packets (with hopLimit), and NIP-01
+// events. Survives server restarts via SQLite WAL mode.
 // ---------------------------------------------------------------------------
-interface BlindRelayBundle {
-  id: string;
-  version: number;
-  service: string;
-  senderSid: string;
-  recipientTag: string;
-  size: number;
-  expiresAt: number;
-  manifestJson: string;
-  payloadB64: string;
-}
-
 interface MeshClient {
   socket: WebSocket;
   nodeId: string;
   topics: Set<string>;
   connectedAt: number;
+  windowStart: number;
+  windowCount: number;
 }
 
+const relayDb = new PersistentRelayDb({
+  dbFileName: process.env.RELAY_DB_FILE || 'iran-relay.sqlite',
+});
 const meshClients = new Set<MeshClient>();
-const dtnBundles = new Map<string, BlindRelayBundle>();
-const seenPacketIds = new Map<string, number>(); // key -> expiresAt
-const blindMailboxQueue = new Map<string, Array<{ id: string; wire: string; ts: number }>>();
+const SEEN_TTL_MS = 10 * 60 * 1000;
+const WS_RATE_WINDOW_MS = 10_000;
+const WS_RATE_MAX_FRAMES = 120;
 
-let relayPacketsForwarded = 0;
-let relayDuplicatesSuppressed = 0;
-let relayNostrEventsRelayed = 0;
+function checkAdminAuth(req: Request): boolean {
+  const configured = process.env.RELAY_ADMIN_TOKEN?.trim();
+  if (!configured) return false;
+  const presented = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+  if (!presented) return false;
+  const a = Buffer.from(configured, 'utf8');
+  const b = Buffer.from(presented, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
 
-const MAX_DTN_BUNDLES = 400;
-const MAX_DTN_PAYLOAD_BYTES = 256 * 1024;
-const SEEN_TTL_MS = 5 * 60 * 1000;
-const MAILBOX_MAX_PER_TOPIC = 50;
+function allowClientFrame(client: MeshClient): boolean {
+  const now = Date.now();
+  if (now - client.windowStart > WS_RATE_WINDOW_MS) {
+    client.windowStart = now;
+    client.windowCount = 0;
+  }
+  client.windowCount += 1;
+  return client.windowCount <= WS_RATE_MAX_FRAMES;
+}
 
 function pruneRelayCaches() {
-  const now = Date.now();
-  for (const [k, exp] of seenPacketIds) {
-    if (exp <= now) seenPacketIds.delete(k);
-  }
-  for (const [id, b] of dtnBundles) {
-    if (b.expiresAt <= now) dtnBundles.delete(id);
-  }
-  for (const [topic, list] of blindMailboxQueue) {
-    const kept = list.filter((item) => now - item.ts < 24 * 60 * 60 * 1000).slice(-MAILBOX_MAX_PER_TOPIC);
-    if (kept.length === 0) blindMailboxQueue.delete(topic);
-    else blindMailboxQueue.set(topic, kept);
+  try {
+    relayDb.prune();
+  } catch {
+    // ignore transient sqlite lock errors
   }
 }
 setInterval(pruneRelayCaches, 60_000).unref();
@@ -171,13 +175,16 @@ async function startServer() {
     res.status(204).end();
   });
 
-  // Health & live mesh relay stats
+  // Health & live persistent mesh relay stats
   const healthHandler = (_req: Request, res: Response) => {
     res.json({
       ok: true,
-      version: '2.0.0-pasargad-mesh-pro',
+      app: 'ایران',
+      version: '3.0.0-iran-mesh-sqlite',
+      persistentRelay: true,
+      storageEngine: 'sqlite-wal',
       push: false,
-      transports: ['mqtt-ws', 'nostr-nip01', 'webrtc-btp', 'ws-blind-relay', 'dtn-rhizome'],
+      transports: ['ble-gatt', 'wifi-direct-native', 'webrtc-btp', 'ws-blind-relay', 'dtn-rhizome', 'mqtt-ws', 'nostr-nip01'],
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     });
   };
@@ -186,15 +193,42 @@ async function startServer() {
 
   app.get('/api/v1/mesh/stats', (_req, res) => {
     pruneRelayCaches();
+    const dbStats = relayDb.getStats();
     res.json({
       ok: true,
       connectedPeers: meshClients.size,
-      activeDtnBundles: dtnBundles.size,
-      blindTopics: blindMailboxQueue.size,
-      packetsForwarded: relayPacketsForwarded,
-      duplicatesSuppressed: relayDuplicatesSuppressed,
-      nostrEventsRelayed: relayNostrEventsRelayed,
+      ...dbStats,
     });
+  });
+
+  // Safe diagnostics endpoint — strictly zero plaintext, keys, or topic contents
+  app.get('/api/v1/mesh/diagnostics', (_req, res) => {
+    pruneRelayCaches();
+    const dbStats = relayDb.getStats();
+    const inventory = relayDb.listDtnInventory().slice(0, 30).map((b) => ({
+      idPrefix: b.id.slice(0, 12),
+      version: b.version,
+      service: b.service,
+      size: b.size,
+      priority: b.priority,
+      expiresAt: b.expiresAt,
+    }));
+    res.json({
+      ok: true,
+      connectedPeers: meshClients.size,
+      peerNodeIds: [...meshClients].map((c) => c.nodeId ? `${c.nodeId.slice(0, 8)}` : 'anon').slice(0, 40),
+      ...dbStats,
+      dtnSummary: inventory,
+    });
+  });
+
+  // Admin-only relay maintenance (requires configured RELAY_ADMIN_TOKEN)
+  app.post('/api/v1/mesh/prune', (req, res) => {
+    if (!checkAdminAuth(req)) {
+      return res.status(401).json({ ok: false, error: 'unauthorized' });
+    }
+    const removed = relayDb.prune();
+    res.json({ ok: true, removed, stats: relayDb.getStats() });
   });
 
   // Connect status
@@ -574,22 +608,31 @@ async function startServer() {
   const wss = new WebSocketServer({ server, path: '/ws/mesh' });
 
   wss.on('connection', (socket) => {
+    const nowInit = Date.now();
     const client: MeshClient = {
       socket,
       nodeId: '',
       topics: new Set(),
-      connectedAt: Date.now(),
+      connectedAt: nowInit,
+      windowStart: nowInit,
+      windowCount: 0,
     };
     meshClients.add(client);
 
-    // Send live welcome stats
+    // Send live welcome stats from persistent SQLite store
+    const initialStats = relayDb.getStats();
     safeSend(socket, {
       op: 'welcome',
       peers: meshClients.size,
-      dtnBundles: dtnBundles.size,
+      dtnBundles: initialStats.activeDtnBundles,
+      persistent: true,
     });
 
     socket.on('message', (raw) => {
+      if (!allowClientFrame(client)) {
+        safeSend(socket, { op: 'error', code: 'RATE_LIMITED' });
+        return;
+      }
       try {
         const text = typeof raw === 'string' ? raw : raw.toString('utf8');
         if (text.length > 512 * 1024) return;
@@ -597,21 +640,19 @@ async function startServer() {
         const op = String(msg.op || '');
 
         if (op === 'hello') {
-          const nid = String(msg.nodeId || '').slice(0, 32);
+          const nid = String(msg.nodeId || '').replace(/[^a-f0-9]/gi, '').slice(0, 32);
           if (nid) client.nodeId = nid;
           return;
         }
 
         if (op === 'sub') {
           const topic = String(msg.topic || '').slice(0, 128);
-          if (!topic) return;
+          if (!topic || !/^[a-zA-Z0-9_:./-]+$/.test(topic)) return;
           client.topics.add(topic);
-          // Flush any queued opaque blind envelopes for this mailbox tag
-          const queued = blindMailboxQueue.get(topic);
-          if (queued && queued.length > 0) {
-            for (const entry of queued) {
-              safeSend(socket, { op: 'envelope', topic, id: entry.id, wire: entry.wire });
-            }
+          // Flush any persisted opaque blind envelopes for this mailbox tag
+          const queued = relayDb.getEnvelopesForTopic(topic);
+          for (const entry of queued) {
+            safeSend(socket, { op: 'envelope', topic, id: entry.id, wire: entry.wire });
           }
           return;
         }
@@ -621,16 +662,8 @@ async function startServer() {
           const id = String(msg.id || '').slice(0, 64);
           const wire = String(msg.wire || '');
           if (!topic || !id || !wire) return;
-          const dedupKey = `pub:${id}`;
-          if (seenPacketIds.has(dedupKey)) {
-            relayDuplicatesSuppressed += 1;
-            return;
-          }
-          seenPacketIds.set(dedupKey, Date.now() + SEEN_TTL_MS);
-          const list = blindMailboxQueue.get(topic) || [];
-          list.push({ id, wire, ts: Date.now() });
-          blindMailboxQueue.set(topic, list.slice(-MAILBOX_MAX_PER_TOPIC));
-          relayPacketsForwarded += 1;
+          const result = relayDb.putBlindEnvelope(topic, id, wire);
+          if (result.duplicate || !result.stored) return;
           for (const peer of meshClients) {
             if (peer !== client && peer.topics.has(topic)) {
               safeSend(peer.socket, { op: 'envelope', topic, id, wire });
@@ -639,56 +672,44 @@ async function startServer() {
           return;
         }
 
-        // Meshtastic-style multi-hop routed packet relay (with hop limit + duplicate cache)
+        // Meshtastic-style multi-hop routed packet relay (hop limit + persistent duplicate cache)
         if (op === 'mesh_packet') {
           const senderId = String(msg.senderId || '').slice(0, 32);
           const packetId = String(msg.packetId || '').slice(0, 32);
           const hopLimit = Number(msg.hopLimit || 0);
-          if (!senderId || !packetId) return;
+          if (!senderId || !packetId || !Number.isFinite(hopLimit)) return;
           const key = `mesh:${senderId}:${packetId}`;
-          if (seenPacketIds.has(key)) {
-            relayDuplicatesSuppressed += 1;
+          if (relayDb.checkAndMarkSeen(key, SEEN_TTL_MS)) {
+            relayDb.incrementMetric('duplicates_suppressed');
             return;
           }
-          seenPacketIds.set(key, Date.now() + SEEN_TTL_MS);
           if (hopLimit <= 0) return;
-          const next = { ...msg, hopLimit: hopLimit - 1, relayedBy: 'pasargad-ws-relay' };
-          relayPacketsForwarded += 1;
+          const safeHop = Math.min(7, Math.max(0, Math.floor(hopLimit) - 1));
+          const next = { ...msg, hopLimit: safeHop, relayedBy: 'iran-ws-relay' };
+          relayDb.incrementMetric('packets_forwarded');
           for (const peer of meshClients) {
             if (peer !== client) safeSend(peer.socket, next);
           }
           return;
         }
 
-        // Serval Rhizome-style DTN bundle manifest advertisement & storage
+        // Serval Rhizome-style persistent DTN bundle manifest advertisement & storage
         if (op === 'dtn_offer') {
           pruneRelayCaches();
-          const summaries = [...dtnBundles.values()].map((b) => ({
-            id: b.id,
-            version: b.version,
-            service: b.service,
-            size: b.size,
-            expiresAt: b.expiresAt,
-          }));
+          const summaries = relayDb.listDtnInventory();
           safeSend(socket, { op: 'dtn_inventory', items: summaries });
           return;
         }
 
         if (op === 'dtn_put') {
-          const bundle = msg.bundle as BlindRelayBundle | undefined;
-          if (!bundle || typeof bundle.id !== 'string' || !/^[a-f0-9]{64}$/i.test(bundle.id)) return;
-          if (!Number.isSafeInteger(bundle.version) || bundle.version < 1) return;
-          if (!Number.isSafeInteger(bundle.size) || bundle.size > MAX_DTN_PAYLOAD_BYTES) return;
-          if (!Number.isSafeInteger(bundle.expiresAt) || bundle.expiresAt <= Date.now()) return;
-          const existing = dtnBundles.get(bundle.id);
-          // Version-monotonic rule from Serval Rhizome
-          if (existing && existing.version >= bundle.version) return;
-          if (dtnBundles.size >= MAX_DTN_BUNDLES && !existing) {
-            const oldest = [...dtnBundles.values()].sort((a, b) => a.expiresAt - b.expiresAt)[0];
-            if (oldest) dtnBundles.delete(oldest.id);
+          const bundle = msg.bundle as PersistedRelayBundle | undefined;
+          if (!bundle) return;
+          const res = relayDb.putDtnBundle(bundle);
+          if (!res.accepted) {
+            safeSend(socket, { op: 'dtn_ack', id: bundle.id, accepted: false, reason: res.reason });
+            return;
           }
-          dtnBundles.set(bundle.id, bundle);
-          relayPacketsForwarded += 1;
+          safeSend(socket, { op: 'dtn_ack', id: bundle.id, accepted: true });
           for (const peer of meshClients) {
             if (peer !== client) {
               safeSend(peer.socket, {
@@ -708,24 +729,22 @@ async function startServer() {
 
         if (op === 'dtn_get') {
           const id = String(msg.id || '');
-          const bundle = dtnBundles.get(id);
-          if (bundle && bundle.expiresAt > Date.now()) {
+          const bundle = relayDb.getDtnBundle(id);
+          if (bundle) {
             safeSend(socket, { op: 'dtn_bundle', bundle });
           }
           return;
         }
 
-        // Nostr-compatible ephemeral event fan-out (Zemzeme / bitchat style)
+        // Nostr-compatible ephemeral event fan-out (with persistent duplicate cache)
         if (op === 'nostr_event') {
           const ev = msg.event as { id?: string; kind?: number } | undefined;
           if (!ev || typeof ev.id !== 'string' || !/^[a-f0-9]{64}$/.test(ev.id)) return;
-          const dedupKey = `nostr:${ev.id}`;
-          if (seenPacketIds.has(dedupKey)) {
-            relayDuplicatesSuppressed += 1;
+          if (relayDb.checkAndMarkSeen(`nostr:${ev.id}`, SEEN_TTL_MS)) {
+            relayDb.incrementMetric('duplicates_suppressed');
             return;
           }
-          seenPacketIds.set(dedupKey, Date.now() + SEEN_TTL_MS);
-          relayNostrEventsRelayed += 1;
+          relayDb.incrementMetric('nostr_events_relayed');
           for (const peer of meshClients) {
             if (peer !== client) safeSend(peer.socket, { op: 'nostr_event', event: ev });
           }
@@ -740,8 +759,14 @@ async function startServer() {
     });
   });
 
+  const shutdown = () => {
+    try { relayDb.close(); } catch { /* noop */ }
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Pasargad Mesh Pro server listening on http://0.0.0.0:${PORT}`);
+    console.log(`Iran Mesh server listening on http://0.0.0.0:${PORT} (SQLite WAL: ${relayDb.dbPath})`);
   });
 }
 

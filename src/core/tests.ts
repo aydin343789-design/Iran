@@ -30,12 +30,23 @@ import {
 } from './dtnBundle';
 import {
   computeChannelHash,
+  createRoutedFrame,
   decodeMeshHeader,
   encodeMeshHeader,
+  evaluateRoutedHop,
   MESH_HEADER_BYTES,
   MeshFloodRouter,
   nodeIdToUint32,
 } from './meshRouter';
+import {
+  getMissingChunkIndices,
+  getTransferProgressPercent,
+  PersistentDtnManager,
+} from './persistentDtn';
+import {
+  HybridTransportCoordinator,
+  rankRoutesForProfile,
+} from './hybridTransport';
 import {
   createEphemeralNostrKeyPair,
   NOSTR_EPHEMERAL_KIND,
@@ -849,6 +860,327 @@ export function runAllSecurityTests(): SecurityTestResult[] {
         `نگاشت دقیق ۹ مسیر ارتباطی: ${mappedOk ? 'موفق' : 'خطا'}`,
         `ثبت و ترتیب معکوس زمانی (۳ ورودی): ${latestFirst ? 'موفق' : 'خطا'}`,
         `پاک‌سازی کامل گزارش: ${clearedOk ? 'موفق' : 'خطا'}`,
+      ],
+    });
+  }
+
+  // Test 15: Real A -> B -> C Sealed Multi-Hop Relay (Intermediate Node Cannot Read Plaintext)
+  {
+    const t0 = performance.now();
+    const { alice: nodeA, bob: nodeC, aliceRatchet: aToCRatchet, aliceAsContactForBob: aForC } = makeContactPair();
+    const nodeB = generateIdentity('گره واسط B');
+    const secretText = 'پیام محرمانه A به C از طریق گره واسط B بدون اینترنت';
+
+    const sealed = sealDirectMessage({
+      sender: nodeA,
+      recipientX25519Pub: nodeC.x25519Public,
+      ratchet: aToCRatchet,
+      msgId: 't-multihop-1',
+      timestamp: Date.now(),
+      text: secretText,
+      transport: 'mesh',
+    });
+
+    const frameAtA = createRoutedFrame({
+      sourceNodeId: nodeA.id,
+      targetNodeId: nodeC.id,
+      senderEd25519Public: nodeA.ed25519Public,
+      senderEd25519Private: nodeA.ed25519Private,
+      opaquePayload: utf8ToBytes(sealed.wirePacket),
+      originMedium: 'ble-gatt',
+      hopLimit: 3,
+    });
+
+    // Intermediate node B verifies signature, cannot read plaintext, and forwards to C
+    const seenAtB = new Set<string>();
+    const hopB = evaluateRoutedHop({
+      frame: frameAtA,
+      myNodeId: nodeB.id,
+      incomingMedium: 'ble-gatt',
+      seenKeys: seenAtB,
+    });
+
+    let bCanDecrypt = false;
+    let cReceivedText = '';
+    let cHops = 0;
+    if (hopB.action === 'forward') {
+      const bTry = unsealDirectMessage({
+        recipient: nodeB,
+        wireOrEnvelope: sealed.wirePacket,
+        contacts: [],
+        seenEnvelopeIds: new Set(),
+        transport: 'mesh',
+      });
+      bCanDecrypt = bTry.ok;
+
+      // Node C receives forwarded frame from B
+      const seenAtC = new Set<string>();
+      const hopC = evaluateRoutedHop({
+        frame: hopB.nextFrame,
+        myNodeId: nodeC.id,
+        incomingMedium: 'wifi-direct',
+        seenKeys: seenAtC,
+      });
+      if (hopC.action === 'deliver') {
+        cHops = hopC.hopsTaken;
+        const wireAtC = bytesToUtf8(hopC.payload);
+        const cOpen = unsealDirectMessage({
+          recipient: nodeC,
+          wireOrEnvelope: wireAtC,
+          contacts: [aForC],
+          seenEnvelopeIds: new Set(),
+          transport: 'mesh',
+        });
+        if (cOpen.ok) cReceivedText = cOpen.data.text;
+      }
+    }
+
+    const passed =
+      hopB.action === 'forward' &&
+      hopB.nextFrame.hopLimit === 2 &&
+      !bCanDecrypt &&
+      cReceivedText === secretText &&
+      cHops === 2;
+
+    results.push({
+      id: 'multihop-a-b-c-sealed',
+      stage: 'مرحله ۱۳ · مش چندمرحله‌ای',
+      title: 'انتقال واقعی A ← B ← C با رمزنگاری سرتاسری و کوربودن واسط',
+      description: 'گره واسط B امضا و TTL بسته را بررسی کرده، hopLimit را کم می‌کند و بدون توانایی خواندن متن آن را به C می‌رساند.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `تصمیم گره واسط B: ${hopB.action} (hopLimit بعدی: ${hopB.action === 'forward' ? hopB.nextFrame.hopLimit : '—'})`,
+        `دسترسی گره B به متن پیام: ${bCanDecrypt ? 'نشت!' : 'صفر (کاملاً رمزنگاری‌شده)'}`,
+        `دریافت و رمزگشایی در مقصد C: ${cReceivedText === secretText ? `موفق (${cHops} جهش)` : 'خطا'}`,
+      ],
+    });
+  }
+
+  // Test 16: Node B Crash/Restart Persistence Recovery (Store-and-Forward)
+  {
+    const t0 = performance.now();
+    const nodeA = generateIdentity('آلیس');
+    const storeBeforeRestart = new PersistentDtnManager();
+    const validBundle = createSignedDtnBundle({
+      identity: nodeA,
+      logicalName: 'reboot-test-1',
+      service: 'meshms',
+      payload: utf8ToBytes('GEREH1:persisted-encrypted-payload'),
+      version: 1,
+      priority: 3,
+      ttlMs: 3600_000,
+    });
+    const addRes = storeBeforeRestart.putBundle(validBundle);
+    storeBeforeRestart.enqueueOutbox({
+      envelopeId: 'env-persist-01',
+      mailboxTag: 'mb-target-c',
+      wire: 'GEREH1:queued-cipher',
+      priority: 2,
+      policy: 'keep-until-ack',
+    });
+
+    // Simulate closing/restarting app by serializing to JSON and loading a brand-new manager
+    const serialized = JSON.stringify(storeBeforeRestart.exportSnapshot());
+    const storeAfterRestart = new PersistentDtnManager();
+    const restored = storeAfterRestart.importSnapshot(JSON.parse(serialized));
+    const gotBundle = storeAfterRestart.getBundle(validBundle.manifest.id);
+    const dueItems = storeAfterRestart.getDueOutbox();
+
+    const passed =
+      addRes.accepted &&
+      restored.restoredBundles === 1 &&
+      restored.restoredOutbox === 1 &&
+      Boolean(gotBundle) &&
+      dueItems.length === 1 &&
+      dueItems[0].envelopeId === 'env-persist-01';
+
+    results.push({
+      id: 'dtn-restart-recovery',
+      stage: 'مرحله ۱۴ · بازیابی ری‌استارت',
+      title: 'ذخیره دائمی و بازیابی صف DTN پس از بسته‌شدن/ری‌استارت',
+      description: 'ذخیره بسته امضاشده و صف ارسال، شبیه‌سازی قطع کامل برنامه، بازیابی در نمونه جدید و حفظ وضعیت تحویل‌نشده‌ها.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `بسته‌های بازیابی‌شده: ${restored.restoredBundles}`,
+        `پیام‌های صف بازیابی‌شده: ${restored.restoredOutbox}`,
+        `اعتبارسنجی مجدد امضا پس از بازیابی: ${gotBundle ? 'موفق' : 'خطا'}`,
+      ],
+    });
+  }
+
+  // Test 17: Interrupted File Transfer Resume From Last Confirmed Chunk
+  {
+    const t0 = performance.now();
+    const manager = new PersistentDtnManager();
+    const cp0 = manager.initTransfer({
+      transferId: 'xf-resume-01',
+      direction: 'receive',
+      medium: 'wifi-lan',
+      totalBytes: 5000,
+      chunkSize: 1000, // 5 chunks (0..4)
+      expectedSha256: 'abc123',
+    });
+    manager.markChunkComplete(cp0.transferId, 0);
+    manager.markChunkComplete(cp0.transferId, 1);
+    manager.markChunkComplete(cp0.transferId, 2);
+    manager.pauseTransfer(cp0.transferId);
+
+    // Reload after disconnect and confirm only chunks 3 and 4 remain
+    const reloaded = new PersistentDtnManager();
+    reloaded.importSnapshot(manager.exportSnapshot());
+    const afterDrop = reloaded.getTransfer(cp0.transferId)!;
+    const missing = getMissingChunkIndices(afterDrop);
+    const pctMid = getTransferProgressPercent(afterDrop);
+
+    reloaded.markChunkComplete(cp0.transferId, 3);
+    const done = reloaded.markChunkComplete(cp0.transferId, 4)!;
+    const passed =
+      missing.length === 2 &&
+      missing[0] === 3 &&
+      missing[1] === 4 &&
+      pctMid === 60 &&
+      done.status === 'completed' &&
+      getTransferProgressPercent(done) === 100;
+
+    results.push({
+      id: 'resumable-transfer-checkpoint',
+      stage: 'مرحله ۱۵ · ادامه انتقال',
+      title: 'ادامه انتقال فایل از آخرین تکه تأییدشده پس از قطع ارتباط',
+      description: 'ذخیره وضعیت تکه‌های دریافت‌شده (۰ تا ۲ از ۵)، شبیه‌سازی قطع ارتباط و ارسال فقط تکه‌های باقی‌مانده (۳ و ۴).',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `پیشرفت قبل از قطع: ${pctMid}٪ · تکه‌های باقی‌مانده: [${missing.join(', ')}]`,
+        `وضعیت نهایی پس از ادامه: ${done.status} (${getTransferProgressPercent(done)}٪)`,
+      ],
+    });
+  }
+
+  // Test 18: Multi-Path Duplicate Delivery Suppression (Exactly-Once)
+  {
+    const t0 = performance.now();
+    const coord = new HybridTransportCoordinator();
+    const first = coord.claimIncomingEnvelope('env-multipath-99'); // via BLE
+    const second = coord.claimIncomingEnvelope('env-multipath-99'); // via Wi-Fi Direct
+    const third = coord.claimIncomingEnvelope('env-multipath-99'); // via WS Relay
+    const passed = first && !second && !third && coord.getDuplicatesBlocked() === 2;
+
+    results.push({
+      id: 'multipath-single-delivery',
+      stage: 'مرحله ۱۶ · ضدتکرار چندمسیره',
+      title: 'دریافت یک‌باره پیام هنگام رسیدن از چند مسیر (BLE + Wi-Fi + Relay)',
+      description: 'وقتی همان بسته از سه مسیر هم‌زمان وارد می‌شود، گیرنده فقط یک نسخه را می‌پذیرد و دو نسخه دیگر را مسدود می‌کند.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `ورود اول (BLE): ${first ? 'پذیرفته شد' : 'خطا'}`,
+        `ورود دوم (Wi-Fi Direct): ${!second ? 'رد شد' : 'خطا'} · ورود سوم (Relay): ${!third ? 'رد شد' : 'خطا'}`,
+        `تعداد کل تکراری‌های مسدودشده: ${coord.getDuplicatesBlocked()}`,
+      ],
+    });
+  }
+
+  // Test 19: Loop Prevention, Hop Exhaustion & Expired TTL Guards
+  {
+    const t0 = performance.now();
+    const nodeA = generateIdentity('A');
+    const nodeB = generateIdentity('B');
+    const now = Date.now();
+    const frame = createRoutedFrame({
+      sourceNodeId: nodeA.id,
+      targetNodeId: 'deadbeef',
+      senderEd25519Public: nodeA.ed25519Public,
+      senderEd25519Private: nodeA.ed25519Private,
+      opaquePayload: utf8ToBytes('cipher'),
+      originMedium: 'ble-gatt',
+      hopLimit: 1,
+      ttlMs: 1000,
+      now,
+    });
+
+    // Loop back to sender A must be rejected
+    const loopRes = evaluateRoutedHop({
+      frame,
+      myNodeId: nodeA.id,
+      incomingMedium: 'ble-gatt',
+      seenKeys: new Set(),
+      now,
+    });
+
+    // Expired TTL must be rejected
+    const expiredRes = evaluateRoutedHop({
+      frame,
+      myNodeId: nodeB.id,
+      incomingMedium: 'wifi-direct',
+      seenKeys: new Set(),
+      now: now + 5000,
+    });
+
+    // HopLimit = 0 for non-target must be dropped
+    const exhaustedRes = evaluateRoutedHop({
+      frame: { ...frame, hopLimit: 0 },
+      myNodeId: nodeB.id,
+      incomingMedium: 'wifi-direct',
+      seenKeys: new Set(),
+      now,
+    });
+
+    const passed =
+      loopRes.action === 'drop' && loopRes.reason === 'LOOP_DETECTED' &&
+      expiredRes.action === 'drop' && expiredRes.reason === 'TTL_EXPIRED' &&
+      exhaustedRes.action === 'drop' && exhaustedRes.reason === 'HOP_LIMIT_EXHAUSTED';
+
+    results.push({
+      id: 'mesh-loop-ttl-guards',
+      stage: 'مرحله ۱۷ · ضدچرخش و TTL',
+      title: 'جلوگیری از چرخش بی‌پایان، پایان Hop Limit و انقضای TTL',
+      description: 'رد خودکار بسته بازگشتی به گره مبدأ (Loop)، رد بسته منقضی‌شده و توقف بازپخش در hopLimit=0.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `تشخیص چرخش (Loop): ${loopRes.action === 'drop' ? loopRes.reason : 'خطا'}`,
+        `رد TTL منقضی‌شده: ${expiredRes.action === 'drop' ? expiredRes.reason : 'خطا'}`,
+        `پایان Hop Limit: ${exhaustedRes.action === 'drop' ? exhaustedRes.reason : 'خطا'}`,
+      ],
+    });
+  }
+
+  // Test 20: Hybrid Route Priority Ranking & Next-Hop Link Quality Scoring
+  {
+    const t0 = performance.now();
+    const allAvailable = new Set<'bluetooth' | 'wifi-direct' | 'wifi-lan' | 'broadcast' | 'ws-relay' | 'mqtt' | 'nostr' | 'worker' | 'dtn'>([
+      'bluetooth', 'wifi-direct', 'wifi-lan', 'broadcast', 'ws-relay', 'mqtt', 'nostr', 'worker', 'dtn',
+    ]);
+    const fileOrder = rankRoutesForProfile('file', allAvailable);
+    const discoveryOrder = rankRoutesForProfile('discovery', allAvailable);
+
+    const router = new MeshFloodRouter('aabbccdd');
+    router.updateNodeMetrics('11111111', 'ble-gatt', { rssiDbm: -88, hopDistance: 2, stabilityScore: 55 });
+    router.updateNodeMetrics('22222222', 'wifi-direct', { rssiDbm: -50, hopDistance: 1, stabilityScore: 95 });
+    const best = router.selectBestNextHop();
+    const alternates = router.selectAlternateRoutes('wifi-direct');
+
+    const passed =
+      fileOrder[0] === 'wifi-direct' &&
+      fileOrder[1] === 'wifi-lan' &&
+      fileOrder[fileOrder.length - 1] === 'bluetooth' &&
+      discoveryOrder[0] === 'bluetooth' &&
+      best?.nodeId === '22222222' &&
+      alternates.some((n) => n.nodeId === '11111111');
+
+    results.push({
+      id: 'hybrid-route-scoring',
+      stage: 'مرحله ۱۸ · انتخاب هوشمند مسیر',
+      title: 'انتخاب خودکار بهترین مسیر ترکیبی و امتیازدهی کیفیت لینک',
+      description: 'اولویت BLE برای کشف دستگاه، Wi-Fi Direct برای فایل حجیم و انتخاب بهترین گره بعدی بر اساس RSSI، فاصله جهش و پایداری.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `اولین مسیر فایل حجیم: ${fileOrder[0]} ← سپس ${fileOrder[1]} (بلوتوث آخرین اولویت)`,
+        `اولین مسیر کشف همتا: ${discoveryOrder[0]}`,
+        `بهترین گره بعدی: ${best?.nodeId} (${best?.medium}) · مسیر جایگزین: ${alternates[0]?.nodeId}`,
       ],
     });
   }

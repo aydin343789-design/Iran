@@ -13,14 +13,30 @@
  *   [14]    nextHop       (last byte of preferred next-hop node ID, 0 = flood)
  *   [15]    relayNode     (last byte of most recent relaying node ID)
  */
-import { bytesToHex, concatBytes, randomBytes, utf8ToBytes } from './encoding';
+import { ed25519 } from '@noble/curves/ed25519.js';
+import {
+  base64UrlToBytes,
+  bytesToBase64Url,
+  bytesToHex,
+  concatBytes,
+  randomBytes,
+  utf8ToBytes,
+} from './encoding';
 
 export const MESH_HEADER_BYTES = 16;
 export const MESH_BROADCAST_ADDR = 0xffffffff;
 export const MESH_MAX_HOP_LIMIT = 7; // 3-bit protocol ceiling matching Meshtastic
-export const MESH_DEFAULT_HOP_LIMIT = 3;
+export const MESH_DEFAULT_HOP_LIMIT = 4;
 
-export type MeshMedium = 'webrtc-btp' | 'ws-relay' | 'nostr' | 'mqtt' | 'broadcast';
+export type MeshMedium =
+  | 'wifi-direct'
+  | 'lan'
+  | 'webrtc-btp'
+  | 'ble-gatt'
+  | 'ws-relay'
+  | 'nostr'
+  | 'mqtt'
+  | 'broadcast';
 
 export interface MeshPacketHeader {
   destinationId: number;
@@ -44,6 +60,9 @@ export interface MeshNodeEntry {
   lastSeenAt: number;
   packetsSeen: number;
   lastRttMs?: number;
+  rssiDbm?: number;
+  stabilityScore?: number; // 0..100
+  bandwidthTier?: 'low' | 'medium' | 'high';
 }
 
 export interface TracerouteHop {
@@ -306,6 +325,72 @@ export class MeshFloodRouter {
     return result;
   }
 
+  /** Computes a composite link-quality score (0..100+) for next-hop routing decisions. */
+  scoreNode(entry: MeshNodeEntry, now = Date.now()): number {
+    const ageSec = Math.max(0, (now - entry.lastSeenAt) / 1000);
+    const freshness = ageSec < 15 ? 30 : ageSec < 60 ? 22 : ageSec < 300 ? 12 : 2;
+    const mediumBonus =
+      entry.medium === 'wifi-direct' ? 28
+        : entry.medium === 'lan' || entry.medium === 'webrtc-btp' ? 25
+          : entry.medium === 'ble-gatt' ? 16
+            : entry.medium === 'broadcast' ? 18
+              : 12;
+    const hopPenalty = entry.lastHopDistance * 7;
+    const rttPenalty = entry.lastRttMs ? Math.min(18, entry.lastRttMs / 50) : 0;
+    const rssiBonus = entry.rssiDbm !== undefined ? Math.max(0, Math.min(20, (entry.rssiDbm + 100) / 3)) : 8;
+    const stability = entry.stabilityScore !== undefined ? (entry.stabilityScore / 100) * 15 : 8;
+    return Math.round(Math.max(0, freshness + mediumBonus + rssiBonus + stability - hopPenalty - rttPenalty));
+  }
+
+  /** Updates or inserts real telemetry for a discovered neighbor node. */
+  updateNodeMetrics(
+    nodeIdHex: string,
+    medium: MeshMedium,
+    metrics: { rssiDbm?: number; rttMs?: number; stabilityScore?: number; displayName?: string; hopDistance?: number },
+    now = Date.now()
+  ): MeshNodeEntry {
+    const addr = nodeIdToUint32(nodeIdHex);
+    const nodeId = uint32ToNodeId(addr);
+    const existing = this.nodes.get(nodeId);
+    const bandwidthTier: 'low' | 'medium' | 'high' =
+      medium === 'wifi-direct' || medium === 'lan' || medium === 'webrtc-btp'
+        ? 'high'
+        : medium === 'ble-gatt'
+          ? 'low'
+          : 'medium';
+    const next: MeshNodeEntry = {
+      nodeId,
+      shortAddr: addr,
+      displayName: metrics.displayName || existing?.displayName,
+      medium,
+      lastHopDistance: metrics.hopDistance ?? existing?.lastHopDistance ?? 1,
+      lastSeenAt: now,
+      packetsSeen: (existing?.packetsSeen || 0) + 1,
+      lastRttMs: metrics.rttMs ?? existing?.lastRttMs,
+      rssiDbm: metrics.rssiDbm ?? existing?.rssiDbm,
+      stabilityScore: metrics.stabilityScore ?? existing?.stabilityScore ?? 75,
+      bandwidthTier,
+    };
+    this.nodes.set(nodeId, next);
+    return next;
+  }
+
+  /** Selects the highest-scoring next-hop candidate (excluding optional broken mediums). */
+  selectBestNextHop(excludeMediums: MeshMedium[] = [], now = Date.now()): MeshNodeEntry | null {
+    const excluded = new Set(excludeMediums);
+    const ranked = [...this.nodes.values()]
+      .filter((n) => !excluded.has(n.medium))
+      .sort((a, b) => this.scoreNode(b, now) - this.scoreNode(a, now));
+    return ranked[0] || null;
+  }
+
+  /** Returns alternate relay paths sorted by quality score for failover. */
+  selectAlternateRoutes(primaryMedium?: MeshMedium, now = Date.now()): MeshNodeEntry[] {
+    return [...this.nodes.values()]
+      .filter((n) => n.medium !== primaryMedium)
+      .sort((a, b) => this.scoreNode(b, now) - this.scoreNode(a, now));
+  }
+
   getNodes(): MeshNodeEntry[] {
     return [...this.nodes.values()].sort((a, b) => b.lastSeenAt - a.lastSeenAt);
   }
@@ -324,4 +409,154 @@ export class MeshFloodRouter {
       deliveredCount: this.deliveredCount,
     };
   }
+}
+
+// ---------------------------------------------------------------------------
+// End-to-End Sealed Multi-Hop Relay Frame (A -> B -> C)
+// Immutable core is Ed25519-signed by origin A; intermediate hop B verifies
+// signature + TTL + duplicate cache, decrements hopLimit, appends hopTrace,
+// and forwards opaque ciphertext WITHOUT being able to read plaintext.
+// ---------------------------------------------------------------------------
+export interface RoutedMeshFrame {
+  v: 1;
+  sourceNodeId: string;
+  targetNodeId: string; // 8-hex node ID or 'ffffffff' for broadcast
+  packetId: string; // unique hex id
+  hopStart: number;
+  hopLimit: number;
+  ttlExpiresAt: number;
+  /** Opaque encrypted ciphertext payload (GEREH1:... or BTP base64url). */
+  payloadB64: string;
+  senderPubKey: string; // Ed25519 public key (base64url)
+  signature: string; // Ed25519 signature over immutable core
+  hopTrace: Array<{ nodeId: string; medium: MeshMedium; ts: number }>;
+}
+
+function routedCoreBytes(f: Pick<RoutedMeshFrame, 'v' | 'sourceNodeId' | 'targetNodeId' | 'packetId' | 'hopStart' | 'ttlExpiresAt' | 'payloadB64' | 'senderPubKey'>): Uint8Array {
+  return utf8ToBytes(
+    JSON.stringify([
+      'iran-routed-mesh-v1',
+      f.v,
+      f.sourceNodeId,
+      f.targetNodeId,
+      f.packetId,
+      f.hopStart,
+      f.ttlExpiresAt,
+      f.payloadB64,
+      f.senderPubKey,
+    ])
+  );
+}
+
+export function createRoutedFrame(params: {
+  sourceNodeId: string;
+  targetNodeId: string;
+  senderEd25519Public: string;
+  senderEd25519Private: string;
+  opaquePayload: Uint8Array;
+  originMedium: MeshMedium;
+  hopLimit?: number;
+  ttlMs?: number;
+  packetId?: string;
+  now?: number;
+}): RoutedMeshFrame {
+  const now = params.now ?? Date.now();
+  const hop = Math.max(1, Math.min(MESH_MAX_HOP_LIMIT, params.hopLimit ?? MESH_DEFAULT_HOP_LIMIT));
+  const packetId = params.packetId || bytesToHex(randomBytes(6));
+  const payloadB64 = bytesToBase64Url(params.opaquePayload);
+  const ttlExpiresAt = now + (params.ttlMs ?? 24 * 60 * 60 * 1000);
+  const core = {
+    v: 1 as const,
+    sourceNodeId: params.sourceNodeId.slice(0, 8),
+    targetNodeId: params.targetNodeId.slice(0, 8),
+    packetId,
+    hopStart: hop,
+    ttlExpiresAt,
+    payloadB64,
+    senderPubKey: params.senderEd25519Public,
+  };
+  const sig = ed25519.sign(routedCoreBytes(core), base64UrlToBytes(params.senderEd25519Private));
+  return {
+    ...core,
+    hopLimit: hop,
+    signature: bytesToBase64Url(sig),
+    hopTrace: [{ nodeId: core.sourceNodeId, medium: params.originMedium, ts: now }],
+  };
+}
+
+export function verifyRoutedFrame(
+  frame: RoutedMeshFrame,
+  now = Date.now()
+): { ok: true } | { ok: false; reason: string } {
+  if (!frame || frame.v !== 1) return { ok: false, reason: 'BAD_VERSION' };
+  if (!frame.sourceNodeId || !frame.targetNodeId || !frame.packetId) return { ok: false, reason: 'MISSING_FIELDS' };
+  if (frame.ttlExpiresAt <= now) return { ok: false, reason: 'TTL_EXPIRED' };
+  if (frame.hopLimit < 0 || frame.hopLimit > MESH_MAX_HOP_LIMIT) return { ok: false, reason: 'BAD_HOP_LIMIT' };
+  if (!Array.isArray(frame.hopTrace) || frame.hopTrace.length > MESH_MAX_HOP_LIMIT + 2) {
+    return { ok: false, reason: 'BAD_HOP_TRACE' };
+  }
+  try {
+    const valid = ed25519.verify(
+      base64UrlToBytes(frame.signature),
+      routedCoreBytes(frame),
+      base64UrlToBytes(frame.senderPubKey)
+    );
+    if (!valid) return { ok: false, reason: 'INVALID_SIGNATURE' };
+  } catch {
+    return { ok: false, reason: 'INVALID_SIGNATURE' };
+  }
+  return { ok: true };
+}
+
+/**
+ * Processes an incoming multi-hop RoutedMeshFrame at node B (or final node C).
+ * Enforces signature verification, TTL, loop prevention, hopLimit, and dedup.
+ */
+export function evaluateRoutedHop(params: {
+  frame: RoutedMeshFrame;
+  myNodeId: string;
+  incomingMedium: MeshMedium;
+  seenKeys: Set<string>;
+  now?: number;
+}):
+  | { action: 'deliver'; payload: Uint8Array; hopsTaken: number }
+  | { action: 'forward'; nextFrame: RoutedMeshFrame; hopsTaken: number }
+  | { action: 'deliver_and_forward'; payload: Uint8Array; nextFrame: RoutedMeshFrame; hopsTaken: number }
+  | { action: 'drop'; reason: string } {
+  const { frame, myNodeId, incomingMedium, seenKeys } = params;
+  const now = params.now ?? Date.now();
+  const cleanMyId = myNodeId.slice(0, 8);
+
+  const check = verifyRoutedFrame(frame, now);
+  if (!check.ok) return { action: 'drop', reason: check.reason };
+
+  const dedupKey = `${frame.sourceNodeId}:${frame.packetId}`;
+  if (seenKeys.has(dedupKey)) return { action: 'drop', reason: 'DUPLICATE' };
+
+  // Loop prevention: drop if our node already appears in hopTrace
+  if (frame.hopTrace.some((h) => h.nodeId === cleanMyId)) {
+    return { action: 'drop', reason: 'LOOP_DETECTED' };
+  }
+
+  seenKeys.add(dedupKey);
+  const hopsTaken = Math.max(1, frame.hopStart - frame.hopLimit + 1);
+  const isForMe = frame.targetNodeId === cleanMyId || frame.targetNodeId === 'ffffffff';
+  const payload = base64UrlToBytes(frame.payloadB64);
+
+  if (frame.hopLimit <= 0 || frame.targetNodeId === cleanMyId) {
+    return isForMe
+      ? { action: 'deliver', payload, hopsTaken }
+      : { action: 'drop', reason: 'HOP_LIMIT_EXHAUSTED' };
+  }
+
+  const nextFrame: RoutedMeshFrame = {
+    ...frame,
+    hopLimit: frame.hopLimit - 1,
+    hopTrace: [...frame.hopTrace, { nodeId: cleanMyId, medium: incomingMedium, ts: now }],
+  };
+
+  if (isForMe) {
+    return { action: 'deliver_and_forward', payload, nextFrame, hopsTaken };
+  }
+  return { action: 'forward', nextFrame, hopsTaken };
 }

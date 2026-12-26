@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -36,19 +36,33 @@ interface RouteLogModalProps {
 export const RouteLogModal: React.FC<RouteLogModalProps> = ({ open, onClose, onNotify }) => {
   const [entries, setEntries] = useState<RouteLogEntry[]>([]);
   const [filter, setFilter] = useState<LogFilter>('all');
+  const onCloseRef = useRef(onClose);
 
   useEffect(() => {
-    return subscribeRouteLog(setEntries);
-  }, []);
+    onCloseRef.current = onClose;
+  });
+
+  useEffect(() => {
+    if (!open) return;
+    return subscribeRouteLog((next) => {
+      setEntries((prev) =>
+        prev.length === next.length &&
+        prev[0]?.id === next[0]?.id &&
+        prev[prev.length - 1]?.id === next[next.length - 1]?.id
+          ? prev
+          : next
+      );
+    });
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  }, [open]);
 
   const filtered = useMemo(() => {
     return entries.filter((e) => {

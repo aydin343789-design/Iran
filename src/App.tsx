@@ -160,11 +160,14 @@ import {
 } from './core/botChat';
 import { SecurityTestsModal } from './components/SecurityTestsModal';
 import { RouteLogModal } from './components/RouteLogModal';
+import { MeshDiagnosticsSheet } from './components/MeshDiagnosticsSheet';
 import { BluetoothMeshClient, type BluetoothMeshSnapshot } from './core/bluetoothMesh';
 import { createSignedDtnBundle } from './core/dtnBundle';
+import { HybridTransportCoordinator } from './core/hybridTransport';
 import { LocalMeshRelayClient, type LocalRelaySnapshot } from './core/localMeshRelay';
 import { MESH_DEFAULT_HOP_LIMIT } from './core/meshRouter';
 import { NostrRelayPool, verifyNostrEvent, type NostrPoolSnapshot } from './core/nostrRelay';
+import { PersistentDtnManager } from './core/persistentDtn';
 import { mapTransportToRoute, recordRouteLog, ROUTE_LABELS } from './core/routeLog';
 import { utf8ToBytes, bytesToUtf8 } from './core/encoding';
 
@@ -359,6 +362,11 @@ export function App() {
   const nostrRef = useRef<NostrRelayPool | null>(null);
   const localRelayRef = useRef<LocalMeshRelayClient | null>(null);
   const bleRef = useRef<BluetoothMeshClient | null>(null);
+  const dtnManagerRef = useRef<PersistentDtnManager | null>(null);
+  if (!dtnManagerRef.current) dtnManagerRef.current = new PersistentDtnManager();
+  const hybridRef = useRef<HybridTransportCoordinator | null>(null);
+  if (!hybridRef.current) hybridRef.current = new HybridTransportCoordinator();
+  const ingestRef = useRef<(wire: string, transport: TransportMode) => { ok: boolean; detail?: string; chatId?: string }>(() => ({ ok: false }));
   const dismissedDupRef = useRef(false);
   const outboxRef = useRef<Record<string, number>>({});
   const inviteConsumedRef = useRef(false);
@@ -385,6 +393,7 @@ export function App() {
   const [meshCode, setMeshCode] = useState(() => window.location.hash.startsWith('#mesh=') ? window.location.hash.slice(6) : '');
   const [securityOpen, setSecurityOpen] = useState(false);
   const [routeLogOpen, setRouteLogOpen] = useState(false);
+  const [diagOpen, setDiagOpen] = useState(false);
   const [alertBanner, setAlertBanner] = useState<IncomingAlertBanner | null>(null);
   const [bluetoothStatus, setBluetoothStatus] = useState<BluetoothMeshSnapshot | null>(null);
   const [meshHopLimit, setMeshHopLimit] = useState(MESH_DEFAULT_HOP_LIMIT);
@@ -581,6 +590,43 @@ export function App() {
     window.addEventListener('pagehide', flush);
     return () => window.removeEventListener('pagehide', flush);
   }, [locked]);
+
+  // Hydrate persistent IndexedDB DTN bundles / outbox / resumable transfer checkpoints
+  useEffect(() => {
+    void dtnManagerRef.current?.hydrate();
+  }, []);
+
+  // Hidden Mesh Diagnostics gesture: swipe up from bottom edge (last 48px) OR press Alt+M
+  useEffect(() => {
+    let startY: number | null = null;
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) return;
+      const y = e.touches[0].clientY;
+      startY = window.innerHeight - y <= 48 ? y : null;
+    };
+    const onTouchEnd = (e: TouchEvent) => {
+      if (startY === null || e.changedTouches.length !== 1) return;
+      const endY = e.changedTouches[0].clientY;
+      if (startY - endY >= 72) {
+        setDiagOpen(true);
+      }
+      startY = null;
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey && (e.key === 'm' || e.key === 'M')) {
+        e.preventDefault();
+        setDiagOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('touchstart', onTouchStart, { passive: true });
+    window.addEventListener('touchend', onTouchEnd, { passive: true });
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('touchstart', onTouchStart);
+      window.removeEventListener('touchend', onTouchEnd);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, []);
 
   // Android/browser back always closes the topmost UI layer first. The current
   // history entry is turned into a root sentinel and a fresh active entry is
@@ -801,7 +847,7 @@ export function App() {
 
       // Synchronous dedup prevents duplicates & ratchet races when the same packet
       // arrives simultaneously from EMQX, HiveMQ, BroadcastChannel, and localStorage.
-      if (seenIdsRef.current.has(env.id) || current.seenEnvelopeIds.includes(env.id)) {
+      if (seenIdsRef.current.has(env.id) || current.seenEnvelopeIds.includes(env.id) || !hybridRef.current?.claimIncomingEnvelope(env.id)) {
         if (env.t === 'dm' && transport === 'relay') {
           const senderMb = envSenderMailboxRef.current.get(env.id);
           if (senderMb) {
@@ -1165,9 +1211,11 @@ export function App() {
     [acknowledgeMesh, notify]
   );
 
+  ingestRef.current = ingest;
+
   const meshIdentityId = locked ? undefined : state?.identity?.id;
   useEffect(() => {
-    setMeshStatus(EMPTY_MESH);
+    setMeshStatus((prev) => (prev === EMPTY_MESH ? prev : EMPTY_MESH));
     if (!meshIdentityId) { setMesh(null); return; }
     const local = new LanMesh({
       space: meshIdentityId,
@@ -1495,9 +1543,9 @@ export function App() {
 
   useEffect(() => {
     if (!mqttEnabled) {
-      relayRef.current?.close();
+      relayRef.current?.close(true);
       relayRef.current = null;
-      setRelayStatus(EMPTY_RELAY);
+      setRelayStatus((prev) => (prev === EMPTY_RELAY ? prev : EMPTY_RELAY));
       return;
     }
     if (!relayRef.current) {
@@ -1605,7 +1653,7 @@ export function App() {
 
   useEffect(() => {
     return () => {
-      relayRef.current?.close();
+      relayRef.current?.close(true);
       relayRef.current = null;
     };
   }, []);
@@ -1613,9 +1661,9 @@ export function App() {
   // Zemzeme / Bitchat-inspired Nostr NIP-01 ephemeral relay pool
   useEffect(() => {
     if (locked || !mqttEnabled) {
-      nostrRef.current?.close();
+      nostrRef.current?.close(true);
       nostrRef.current = null;
-      setNostrStatus(null);
+      setNostrStatus((prev) => (prev === null ? prev : null));
       return;
     }
     if (!nostrRef.current) {
@@ -1642,7 +1690,7 @@ export function App() {
 
   useEffect(() => {
     return () => {
-      nostrRef.current?.close();
+      nostrRef.current?.close(true);
       nostrRef.current = null;
     };
   }, []);
@@ -1653,7 +1701,7 @@ export function App() {
     if (locked) {
       localRelayRef.current?.close();
       localRelayRef.current = null;
-      setLocalRelayStatus(null);
+      setLocalRelayStatus((prev) => (prev === null ? prev : null));
       return;
     }
     if (!localRelayRef.current) {
@@ -1714,16 +1762,16 @@ export function App() {
             cipher: 'ChaCha20-Poly1305',
             detail: deviceName ? `از دستگاه بلوتوث: ${deviceName}` : 'دریافت از بلوتوث BLE',
           });
-          ingest(wire, 'mesh');
+          ingestRef.current(wire, 'mesh');
         },
       });
       setBluetoothStatus(bleRef.current.getSnapshot());
     }
     return () => {
-      bleRef.current?.disconnect();
+      bleRef.current?.disconnect(true);
       bleRef.current = null;
     };
-  }, [ingest]);
+  }, []);
 
   // BroadcastChannel bus for instant same-browser multi-tab delivery & nearby discovery
   useEffect(() => {
@@ -1764,7 +1812,12 @@ export function App() {
           );
         }
       }
-      setNearby((prev) => prev.filter((p) => p.seenAt > Date.now() - 12_000));
+      setNearby((prev) => {
+        if (!prev.length) return prev;
+        const cutoff = Date.now() - 12_000;
+        const filtered = prev.filter((p) => p.seenAt > cutoff);
+        return filtered.length === prev.length ? prev : filtered;
+      });
     }, 4000);
 
     return () => {
@@ -3023,6 +3076,18 @@ export function App() {
     return () => { cancelled = true; window.clearInterval(timer); };
   }, [ingest, locked, state?.identity, state?.chats, state?.settings?.cloudUrl]);
 
+  const closeRouteLog = useCallback(() => setRouteLogOpen(false), []);
+  const closeSecurity = useCallback(() => setSecurityOpen(false), []);
+  const closeDiag = useCallback(() => setDiagOpen(false), []);
+  const closeMesh = useCallback(() => {
+    setMeshOpen(false);
+    if (window.location.hash.startsWith('#mesh=')) {
+      const url = new URL(window.location.href);
+      url.hash = '';
+      window.history.replaceState({ pasargadGuard: false }, '', url);
+    }
+  }, []);
+
   const identity = state?.identity;
   if (locked) return <LockScreen onUnlock={unlock} onWipe={wipeAll} />;
   if (!state || !identity) return <Onboarding isolatedMode={isolatedMode} onComplete={completeOnboarding} />;
@@ -3776,14 +3841,7 @@ export function App() {
         onRemoveNostrRelay={(url) => nostrRef.current?.removeRelay(url)}
         onOpenSecurityLab={() => setSecurityOpen(true)}
         onOpenRouteLog={() => setRouteLogOpen(true)}
-        onClose={() => {
-          setMeshOpen(false);
-          if (window.location.hash.startsWith('#mesh=')) {
-            const url = new URL(window.location.href);
-            url.hash = '';
-            window.history.replaceState({ pasargadGuard: false }, '', url);
-          }
-        }}
+        onClose={closeMesh}
         onContact={(card) => {
           addContactCard(card);
           setMeshOpen(false);
@@ -3793,14 +3851,27 @@ export function App() {
 
       <RouteLogModal
         open={routeLogOpen}
-        onClose={() => setRouteLogOpen(false)}
+        onClose={closeRouteLog}
         onNotify={notify}
       />
 
       <SecurityTestsModal
         open={securityOpen}
         rejectedCount={state.rejectedCount}
-        onClose={() => setSecurityOpen(false)}
+        onClose={closeSecurity}
+      />
+
+      <MeshDiagnosticsSheet
+        open={diagOpen}
+        onClose={closeDiag}
+        meshStatus={meshStatus}
+        bluetoothStatus={bluetoothStatus}
+        localRelay={localRelayStatus}
+        nostrStatus={nostrStatus}
+        relayStatus={relayStatus}
+        nearbyPeers={nearby}
+        dtnManager={dtnManagerRef.current!}
+        hybridCoordinator={hybridRef.current!}
       />
 
       {alertBanner && (

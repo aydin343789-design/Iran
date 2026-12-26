@@ -210,7 +210,7 @@ export class NostrRelayPool {
     };
     this.relays.set(url, entry);
     if (autoConnect && !this.stopped) this.openRelay(entry);
-    this.emit();
+    if (autoConnect) this.emit();
     return true;
   }
 
@@ -392,7 +392,7 @@ export class NostrRelayPool {
     };
   }
 
-  close() {
+  close(silent = false) {
     this.stopped = true;
     for (const entry of this.relays.values()) {
       if (entry.reconnectTimer) window.clearTimeout(entry.reconnectTimer);
@@ -401,6 +401,6 @@ export class NostrRelayPool {
       entry.connected = false;
       entry.connecting = false;
     }
-    this.emit();
+    if (!silent) this.emit();
   }
 }

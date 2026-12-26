@@ -175,12 +175,23 @@ export class LocalMeshRelayClient {
         duplicatesSuppressed?: number;
         nostrEventsRelayed?: number;
       };
-      this.serverPeers = data.connectedPeers ?? this.serverPeers;
-      this.serverDtnBundles = data.activeDtnBundles ?? this.serverDtnBundles;
-      this.serverPacketsForwarded = data.packetsForwarded ?? this.serverPacketsForwarded;
-      this.serverDuplicatesSuppressed = data.duplicatesSuppressed ?? this.serverDuplicatesSuppressed;
-      this.serverNostrEventsRelayed = data.nostrEventsRelayed ?? this.serverNostrEventsRelayed;
-      this.emit();
+      const nextPeers = data.connectedPeers ?? this.serverPeers;
+      const nextBundles = data.activeDtnBundles ?? this.serverDtnBundles;
+      const nextForwarded = data.packetsForwarded ?? this.serverPacketsForwarded;
+      const nextDup = data.duplicatesSuppressed ?? this.serverDuplicatesSuppressed;
+      const nextNostr = data.nostrEventsRelayed ?? this.serverNostrEventsRelayed;
+      const changed =
+        nextPeers !== this.serverPeers ||
+        nextBundles !== this.serverDtnBundles ||
+        nextForwarded !== this.serverPacketsForwarded ||
+        nextDup !== this.serverDuplicatesSuppressed ||
+        nextNostr !== this.serverNostrEventsRelayed;
+      this.serverPeers = nextPeers;
+      this.serverDtnBundles = nextBundles;
+      this.serverPacketsForwarded = nextForwarded;
+      this.serverDuplicatesSuppressed = nextDup;
+      this.serverNostrEventsRelayed = nextNostr;
+      if (changed) this.emit();
     } catch {
       // ignore offline
     }

@@ -38,17 +38,24 @@ export function useIncomingAlerts(
   const seen = useRef<Set<string> | null>(null);
   const owner = useRef<string | null>(null);
   const startedAt = useRef(0);
+  const onBannerRef = useRef(onBanner);
+  useEffect(() => {
+    onBannerRef.current = onBanner;
+  });
+
+  const totalUnread = state
+    ? state.chats.reduce((sum, c) => sum + (c.muted ? 0 : c.unreadCount || 0), 0)
+    : 0;
 
   // Sync unread counter to browser tab title + OS app badge
   useEffect(() => {
     if (!enabled || !state) return;
-    const totalUnread = state.chats.reduce((sum, c) => sum + (c.muted ? 0 : c.unreadCount || 0), 0);
     void setAppBadge(totalUnread);
     document.title =
       totalUnread > 0
         ? `(${toFaDigits(totalUnread)}) ایران — پیام جدید`
         : 'ایران — پیام‌رسان رمزنگاری‌شده و شبکهٔ مش آفلاین';
-  }, [state, enabled]);
+  }, [totalUnread, enabled, Boolean(state)]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!enabled || !state?.identity) return;
@@ -92,7 +99,7 @@ export function useIncomingAlerts(
       // Always send in-app banner + sound when user isn't currently looking at that chat
       if (activeChatId.current !== chatId || hidden) {
         playMessageSound();
-        onBanner?.({
+        onBannerRef.current?.({
           chatId,
           title: state.settings.notificationPreview ? chat.title : 'ایران',
           senderName: last.senderName,

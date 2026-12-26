@@ -430,13 +430,22 @@ export class PublicMqttRelay {
 
   setSubscriptions(topics: string[]) {
     const next = new Set(topics.filter(Boolean));
+    let changed = next.size !== this.baseSubscriptions.size;
+    if (!changed) {
+      for (const topic of next) {
+        if (!this.baseSubscriptions.has(topic)) {
+          changed = true;
+          break;
+        }
+      }
+    }
     this.baseSubscriptions = next;
     for (const topic of next) {
       for (const conn of this.connections) {
         conn.subscribe(topic);
       }
     }
-    this.emitStatus();
+    if (changed) this.emitStatus();
   }
 
   addSubscription(topic: string) {
@@ -472,11 +481,11 @@ export class PublicMqttRelay {
     return false;
   }
 
-  close() {
+  close(silent = false) {
     for (const conn of this.connections) {
       conn.close();
     }
-    this.emitStatus();
+    if (!silent) this.emitStatus();
   }
 
   retry() {

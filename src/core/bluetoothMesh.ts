@@ -276,7 +276,7 @@ export class BluetoothMeshClient {
     }
   }
 
-  disconnect() {
+  disconnect(silent = false) {
     try {
       this.device?.gatt?.disconnect();
     } catch {
@@ -287,6 +287,6 @@ export class BluetoothMeshClient {
     this.connected = false;
     this.connecting = false;
     this.reassembler.clear();
-    this.emit();
+    if (!silent) this.emit();
   }
 }

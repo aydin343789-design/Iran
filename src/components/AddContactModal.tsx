@@ -141,15 +141,15 @@ export const AddContactModal: React.FC<AddContactModalProps> = ({
   // Automatically resolve short 8-10 char codes from local cache or online relay
   useEffect(() => {
     if (!open || !token || token.kind !== 'short') {
-      setResolvedPayload(null);
-      setResolving(false);
-      setResolveFailed(false);
+      setResolvedPayload((prev) => (prev === null ? prev : null));
+      setResolving((prev) => (prev ? false : prev));
+      setResolveFailed((prev) => (prev ? false : prev));
       return;
     }
     let cancelled = false;
     setResolving(true);
     setResolveFailed(false);
-    setResolvedPayload(null);
+    setResolvedPayload((prev) => (prev === null ? prev : null));
 
     onResolveShortCode(token.code).then((payload) => {
       if (cancelled) return;

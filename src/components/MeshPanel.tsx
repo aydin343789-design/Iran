@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   Activity,
@@ -98,6 +98,11 @@ export function MeshPanel({
   const [traceTarget, setTraceTarget] = useState('');
   const connected = snapshot.peers.filter((peer) => peer.state === 'connected');
 
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  });
+
   useEffect(() => {
     if (initialCode) {
       setInput(initialCode);
@@ -108,11 +113,11 @@ export function MeshPanel({
   useEffect(() => {
     if (!open) return;
     const close = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('keydown', close);
     return () => window.removeEventListener('keydown', close);
-  }, [open, onClose]);
+  }, [open]);
 
   useEffect(() => {
     setQr('');
