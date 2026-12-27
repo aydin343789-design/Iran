@@ -1,6 +1,6 @@
 'use client';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Bell, Film, Globe2, MessageCircle, Network, Radio, ScrollText, Settings, Users } from 'lucide-react';
+import { Bell, Clapperboard, Film, Globe2, MessageCircle, Network, Radio, ScrollText, Settings, Users } from 'lucide-react';
 import {
   createChannelKeyPair,
   createSenderKey,
@@ -122,6 +122,7 @@ import { Sidebar } from './components/Sidebar';
 import { BrandLogo, brandAsset, PASARGAD_WALLPAPER } from './components/Brand';
 import { MeshPanel } from './components/MeshPanel';
 import { CyrusHome } from './components/CyrusHome';
+import { CreatorStudioPanel } from './components/CreatorStudioPanel';
 import { UpdateNotice, type AppUpdateInfo } from './components/UpdateNotice';
 import { ConnectPanel } from './components/ConnectPanel';
 import { TelegramRoutesPanel } from './components/TelegramRoutesPanel';
@@ -394,7 +395,7 @@ export function App() {
   const [aiBusy, setAiBusy] = useState(false);
   activeChatIdRef.current = activeChatId;
   const [mobileShowChat, setMobileShowChat] = useState(false);
-  const [section, setSection] = useState<'chats' | 'cyrus' | 'connect' | 'routes'>(() => window.location.hash.startsWith('#routes') || window.location.hash.startsWith('#shield') ? 'routes' : window.location.hash.startsWith('#connect') ? 'connect' : window.location.hash.startsWith('#cyrus') ? 'cyrus' : 'chats');
+  const [section, setSection] = useState<'chats' | 'cyrus' | 'connect' | 'routes' | 'studio'>(() => window.location.hash.startsWith('#studio') ? 'studio' : window.location.hash.startsWith('#routes') || window.location.hash.startsWith('#shield') ? 'routes' : window.location.hash.startsWith('#connect') ? 'connect' : window.location.hash.startsWith('#cyrus') ? 'cyrus' : 'chats');
   const [cyrusTarget, setCyrusTarget] = useState(() => window.location.hash.match(/^#cyrus\/([a-f0-9]{24})$/)?.[1]);
   const [mesh, setMesh] = useState<LanMesh | null>(null);
   const [meshStatus, setMeshStatus] = useState<MeshSnapshot>(EMPTY_MESH);
@@ -779,6 +780,10 @@ export function App() {
 
   useEffect(() => {
     const onHash = () => {
+      if (window.location.hash.startsWith('#studio')) {
+        setSection('studio');
+        return;
+      }
       if (window.location.hash.startsWith('#routes') || window.location.hash.startsWith('#shield')) {
         setSection('routes');
         return;
@@ -1401,7 +1406,13 @@ export function App() {
     const timer = window.setInterval(() => void drainInbox(false), 45_000);
     const onOnline = () => { void drainInbox(true); };
     const onVisible = () => { if (document.visibilityState === 'visible') void drainInbox(false); };
-    const onServiceWorker = (event: MessageEvent) => { if (event.data?.type === 'INBOX_PULL') void drainInbox(false); };
+    const onServiceWorker = (event: MessageEvent) => {
+      if (event.data?.type === 'INBOX_PULL') void drainInbox(false);
+      if (event.data?.type === 'OPEN_CHAT' && typeof event.data.chatId === 'string' && event.data.chatId) {
+        selectChatRef.current(event.data.chatId);
+        setSection('chats');
+      }
+    };
     window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisible);
     navigator.serviceWorker?.addEventListener('message', onServiceWorker);
@@ -3318,14 +3329,14 @@ export function App() {
     }
   };
 
-  const navigate = (target: 'chats' | 'cyrus' | 'connect' | 'routes') => {
+  const navigate = (target: 'chats' | 'cyrus' | 'connect' | 'routes' | 'studio') => {
     setSection(target);
     if (target !== 'chats') setMobileShowChat(false);
     setContactsOpen(false);
     setSettingsOpen(false);
     if (target === 'chats') { setMobileShowChat(false); setCyrusTarget(undefined); }
     const url = new URL(window.location.href);
-    url.hash = target === 'cyrus' ? 'cyrus' : target === 'connect' ? 'connect' : target === 'routes' ? 'routes' : '';
+    url.hash = target === 'cyrus' ? 'cyrus' : target === 'connect' ? 'connect' : target === 'routes' ? 'routes' : target === 'studio' ? 'studio' : '';
     window.history.replaceState({ pasargadGuard: false }, '', url);
   };
   const updateCyrus = (patch: Partial<CyrusSettings>) => setState((prev) => prev ? { ...prev, cyrus: { ...(prev.cyrus || EMPTY_CYRUS), ...patch } } : prev);
@@ -3373,6 +3384,7 @@ export function App() {
               <button type="button" className={section === 'cyrus' ? 'is-active' : ''} onClick={() => navigate('cyrus')}><Film size={17} /> ایران‌ستاگرام</button>
               <button type="button" className={section === 'connect' ? 'is-active' : ''} onClick={() => navigate('connect')}><Radio size={17} /> Connect</button>
               <button type="button" className={section === 'routes' ? 'is-active' : ''} onClick={() => navigate('routes')}><Globe2 size={17} /> مسیرهای تلگرام</button>
+              <button type="button" className={section === 'studio' ? 'is-active' : ''} onClick={() => navigate('studio')}><Clapperboard size={17} /> استودیو</button>
         </nav>
         <div className="pas-top-actions">
           <button type="button" className="pas-mesh-button" onClick={() => setRouteLogOpen(true)} aria-label="لاگ مسیر ارسال"><ScrollText size={16} /><span className="hidden sm:inline">لاگ مسیر</span></button>
@@ -3380,7 +3392,56 @@ export function App() {
           <button type="button" className="pas-me" aria-label="پروفایل و لینک دعوت" onClick={() => setIdentityOpen(true)}>{identity.avatarUrl ? <img src={identity.avatarUrl} alt="" /> : <span>{identity.displayName.slice(0, 1)}</span>}</button>
         </div>
       </header>
-      {section === 'routes' ? <TelegramRoutesPanel
+      {section === 'studio' ? <CreatorStudioPanel
+        isAdmin={moderator}
+        notify={notify}
+        onOpenReels={() => navigate('cyrus')}
+        onPublishToOfficialChannel={async ({ caption, blob, mimeType, fileName }) => {
+          const official = state.chats.find((c) => c.id === 'ch-pasargad-official') || state.chats.find((c) => c.id === 'ch-pasargad-public');
+          if (!official) throw new Error('کانال رسمی پیدا نشد.');
+          const file = new File([blob], fileName, { type: mimeType });
+          const reader = new FileReader();
+          const dataUrl = await new Promise<string>((resolve, reject) => {
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => reject(new Error('خواندن فایل خروجی ناموفق بود.'));
+            reader.readAsDataURL(file);
+          });
+          const buf = await blob.arrayBuffer();
+          const hashBuf = await crypto.subtle.digest('SHA-256', buf);
+          const sha256Hex = Array.from(new Uint8Array(hashBuf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+          const chunkSize = 64 * 1024;
+          const media: MediaAttachment = {
+            kind: mimeType.startsWith('video/') ? 'file' : 'image',
+            mediaSubtype: mimeType.startsWith('video/') ? 'video' : 'photo',
+            name: fileName,
+            mimeType,
+            sizeBytes: blob.size,
+            chunkCount: Math.max(1, Math.ceil(blob.size / chunkSize)),
+            chunkSize,
+            sha256Hex,
+            dataUrl,
+          };
+          const msg: ChatMessage = {
+            id: `studio-post-${Date.now()}`,
+            chatId: official.id,
+            senderId: identity.id,
+            senderName: identity.displayName,
+            outgoing: true,
+            text: caption,
+            media,
+            timestamp: Date.now(),
+            status: 'relayed',
+            transport: 'relay',
+          };
+          setState((prev) => prev ? {
+            ...prev,
+            messages: { ...prev.messages, [official.id]: [...(prev.messages[official.id] || []), msg] },
+            chats: prev.chats.map((c) => c.id === official.id ? { ...c, lastMessageAt: msg.timestamp } : c),
+          } : prev);
+          selectChat(official.id);
+          navigate('chats');
+        }}
+      /> : section === 'routes' ? <TelegramRoutesPanel
         settings={state.settings}
         relayLive={relayStatus.connected}
         onAddTelegramChannel={(username) => { void addTelegramChannelFromRoutes(username); }}
@@ -3393,11 +3454,145 @@ export function App() {
         onChannelAdded={subscribePersonalConnectChannel}
         onAdded={() => navigate('chats')}
       /> : section === 'cyrus' ? (
-        <CyrusHome identity={identity} library={state.cyrus || EMPTY_CYRUS} records={cyrusRecords} mesh={mesh}
-          netRef={netRef} relayLive={relayStatus.connected} blocked={state.blocked || []}
-          moderation={state.moderation} owner={moderator} onBlock={cyrusBlock} onReport={cyrusReport}
-          onModerate={cyrusModerate} assetVersion={assetVersion} target={cyrusTarget} connected={connectedMesh}
-          onLibrary={updateCyrus} onRecord={publishCyrus} onMesh={() => setMeshOpen(true)} notify={notify} />
+        <CyrusHome
+          identity={identity}
+          library={state.cyrus || EMPTY_CYRUS}
+          records={cyrusRecords}
+          mesh={mesh}
+          netRef={netRef}
+          relayLive={relayStatus.connected}
+          blocked={state.blocked || []}
+          moderation={state.moderation}
+          owner={moderator}
+          onBlock={cyrusBlock}
+          onReport={cyrusReport}
+          onModerate={cyrusModerate}
+          assetVersion={assetVersion}
+          target={cyrusTarget}
+          connected={connectedMesh}
+          onLibrary={updateCyrus}
+          onRecord={publishCyrus}
+          onMesh={() => setMeshOpen(true)}
+          notify={notify}
+          chats={state.chats}
+          contacts={state.contacts}
+          messages={state.messages}
+          unreadDmCount={state.chats.filter((c) => c.kind === 'direct' && !c.aiAssistant && !c.botPlatform).reduce((sum, c) => sum + (c.unreadCount || 0), 0)}
+          onOpenChat={(chatId) => {
+            selectChat(chatId);
+            navigate('chats');
+          }}
+          onOpenMessenger={() => navigate('chats')}
+          onSendDirectToChat={async (chatId, text) => {
+            const cur = stateRef.current;
+            const targetChat = cur?.chats.find((c) => c.id === chatId && c.kind === 'direct' && c.contactId);
+            const liveContact = targetChat?.contactId ? cur?.contacts.find((c) => c.id === targetChat.contactId) : undefined;
+            if (!cur?.identity || !targetChat || !liveContact) return false;
+            const localOnly = Boolean(cur.settings.meshOnly || !cur.transport.online || !navigator.onLine);
+            const path: TransportMode = localOnly ? 'mesh' : 'relay';
+            const sentStatus = !localOnly && relayRef.current?.getSnapshot().connected ? 'relayed' as const : 'queued' as const;
+            const msgId = `igdm-${bytesToHex(randomBytes(6))}`;
+            const now = Date.now();
+            const sealed = sealDirectMessage({
+              sender: cur.identity,
+              recipientX25519Pub: liveContact.x25519Public,
+              ratchet: liveContact.ratchet,
+              msgId,
+              timestamp: now,
+              text,
+              transport: path,
+            });
+            seenIdsRef.current.add(sealed.envelope.id);
+            const dmTopic = `${RELAY_PREFIX}/dm/${liveContact.mailboxTag}`;
+            const nextState: GerehAppState = {
+              ...cur,
+              contacts: cur.contacts.map((c) => c.id === liveContact.id ? { ...c, ratchet: sealed.nextRatchet } : c),
+              chats: cur.chats.map((c) => c.id === targetChat.id ? { ...c, lastMessageAt: now } : c),
+              messages: {
+                ...cur.messages,
+                [targetChat.id]: [
+                  ...(cur.messages[targetChat.id] || []),
+                  {
+                    id: msgId,
+                    chatId: targetChat.id,
+                    senderId: cur.identity.id,
+                    senderName: cur.identity.displayName,
+                    senderColor: cur.identity.avatarColor,
+                    outgoing: true,
+                    text,
+                    timestamp: now,
+                    status: sentStatus,
+                    transport: path,
+                    proof: sealed.proof,
+                  },
+                ],
+              },
+              seenEnvelopeIds: [...cur.seenEnvelopeIds.slice(-2000), sealed.envelope.id],
+            };
+            stateRef.current = nextState;
+            setState(nextState);
+            routeEnvelope(sealed.proof, dmTopic, localOnly);
+            if (!localOnly) void cloudDeliver(liveContact, sealed.envelope.id, sealed.wirePacket);
+            return true;
+          }}
+          onMessageAuthor={async (authorPubKey, initialText) => {
+            const cur = stateRef.current;
+            const contact = cur?.contacts.find((c) => c.ed25519Public === authorPubKey);
+            const chat = contact ? cur?.chats.find((c) => c.kind === 'direct' && c.contactId === contact.id) : undefined;
+            if (!cur?.identity || !contact || !chat) return false;
+            if (!initialText?.trim()) {
+              selectChat(chat.id);
+              navigate('chats');
+              return true;
+            }
+            const localOnly = Boolean(cur.settings.meshOnly || !cur.transport.online || !navigator.onLine);
+            const path: TransportMode = localOnly ? 'mesh' : 'relay';
+            const sentStatus = !localOnly && relayRef.current?.getSnapshot().connected ? 'relayed' as const : 'queued' as const;
+            const msgId = `igst-${bytesToHex(randomBytes(6))}`;
+            const now = Date.now();
+            const sealed = sealDirectMessage({
+              sender: cur.identity,
+              recipientX25519Pub: contact.x25519Public,
+              ratchet: contact.ratchet,
+              msgId,
+              timestamp: now,
+              text: initialText,
+              transport: path,
+            });
+            seenIdsRef.current.add(sealed.envelope.id);
+            const dmTopic = `${RELAY_PREFIX}/dm/${contact.mailboxTag}`;
+            const nextState: GerehAppState = {
+              ...cur,
+              contacts: cur.contacts.map((c) => c.id === contact.id ? { ...c, ratchet: sealed.nextRatchet } : c),
+              chats: cur.chats.map((c) => c.id === chat.id ? { ...c, lastMessageAt: now } : c),
+              messages: {
+                ...cur.messages,
+                [chat.id]: [
+                  ...(cur.messages[chat.id] || []),
+                  {
+                    id: msgId,
+                    chatId: chat.id,
+                    senderId: cur.identity.id,
+                    senderName: cur.identity.displayName,
+                    senderColor: cur.identity.avatarColor,
+                    outgoing: true,
+                    text: initialText,
+                    timestamp: now,
+                    status: sentStatus,
+                    transport: path,
+                    proof: sealed.proof,
+                  },
+                ],
+              },
+              seenEnvelopeIds: [...cur.seenEnvelopeIds.slice(-2000), sealed.envelope.id],
+            };
+            stateRef.current = nextState;
+            setState(nextState);
+            routeEnvelope(sealed.proof, dmTopic, localOnly);
+            if (!localOnly) void cloudDeliver(contact, sealed.envelope.id, sealed.wirePacket);
+            return true;
+          }}
+        />
       ) : <div className={`pas-workspace ${mobileShowChat ? 'pas-list-hidden' : ''}`}>
       <div className={`${mobileShowChat ? 'hidden md:flex' : 'flex'} w-full md:w-auto h-full shrink-0`}>
         <Sidebar
@@ -3447,7 +3642,7 @@ export function App() {
 
       {/* Telegram-style mobile bottom navigation */}
       </div>}
-      {(!mobileShowChat || section === 'cyrus' || section === 'connect' || section === 'routes') && (
+      {(!mobileShowChat || section === 'cyrus' || section === 'connect' || section === 'routes' || section === 'studio') && (
         <nav
           className="md:hidden fixed bottom-0 inset-x-0 z-30 flex items-center justify-around border-t backdrop-blur-sm"
           style={{
@@ -3493,6 +3688,13 @@ export function App() {
               active: section === 'routes' && !contactsOpen && !settingsOpen,
               icon: <Globe2 size={21} strokeWidth={1.9} />,
               onClick: () => navigate('routes'),
+            },
+            {
+              id: 'studio',
+              label: 'استودیو',
+              active: section === 'studio' && !contactsOpen && !settingsOpen,
+              icon: <Clapperboard size={21} strokeWidth={1.9} />,
+              onClick: () => navigate('studio'),
             },
             {
               id: 'settings',
@@ -3756,6 +3958,7 @@ export function App() {
         onOpenCreateGroup={() => setCreateMode('group')}
         onOpenCreateChannel={() => setCreateMode('channel')}
         onOpenSettings={() => setSettingsOpen(true)}
+        onOpenStudio={() => navigate('studio')}
         onLockNow={() => {
           passcodeRef.current = undefined;
           setLocked(true);
@@ -4037,20 +4240,22 @@ export function App() {
         <button
           type="button"
           onClick={() => {
-            selectChat(alertBanner.chatId);
-            setSection('chats');
+            if (alertBanner.chatId) {
+              selectChat(alertBanner.chatId);
+              setSection('chats');
+            }
             setAlertBanner(null);
           }}
-          className="fixed top-4 left-1/2 -translate-x-1/2 z-[70] w-[calc(100%-2rem)] max-w-md p-3.5 rounded-2xl shadow-2xl border flex items-center gap-3 text-right cursor-pointer anim-modal"
+          className="fixed top-4 left-1/2 -translate-x-1/2 z-[70] w-[calc(100%-2rem)] max-w-md p-3.5 rounded-2xl shadow-2xl border-2 flex items-center gap-3 text-right cursor-pointer anim-modal"
           style={{
             backgroundColor: 'var(--tg-modal-bg)',
-            borderColor: 'var(--tg-accent)',
+            borderColor: alertBanner.priority === 'high' ? '#f59e0b' : 'var(--tg-accent)',
             color: 'var(--tg-text)',
           }}
         >
           <span
             className="w-9 h-9 rounded-full shrink-0 flex items-center justify-center text-white"
-            style={{ backgroundColor: 'var(--tg-accent)' }}
+            style={{ backgroundColor: alertBanner.priority === 'high' ? '#d97706' : 'var(--tg-accent)' }}
           >
             <Bell size={17} />
           </span>

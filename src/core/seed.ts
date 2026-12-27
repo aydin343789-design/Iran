@@ -426,10 +426,11 @@ export function upgradeStateIfNeeded(input: GerehAppState): GerehAppState {
     };
   }
 
-  // Ensure EMQX (fast primary) and HiveMQ (parallel backup) are both present and enabled
-  const existingRelays = (state.relays || []).map((r) =>
-    r.url.includes('test.mosquitto.org') ? { ...r, enabled: false } : r
-  );
+  // Ensure EMQX (fast primary) and HiveMQ (parallel backup) are both present and enabled,
+  // and drop legacy placeholder YOUR-RELAY-* entries so real working personal relays take their place.
+  const existingRelays = (state.relays || [])
+    .filter((r) => !r.url.includes('YOUR-RELAY-') && !r.url.includes('.invalid'))
+    .map((r) => (r.url.includes('test.mosquitto.org') ? { ...r, enabled: false } : r));
   const emqx = existingRelays.find((r) => r.url.includes('broker.emqx.io')) || { ...DEFAULT_RELAYS[0] };
   const hive = existingRelays.find((r) => r.url.includes('broker.hivemq.com')) || { ...DEFAULT_RELAYS[1] };
   const relays = [
@@ -440,7 +441,7 @@ export function upgradeStateIfNeeded(input: GerehAppState): GerehAppState {
     ),
   ];
 
-  // Merge any missing default relays (Google backup slots, etc.)
+  // Merge any missing default relays (including the 12 real regional personal relays)
   const existingIds = new Set(relays.map((r) => r.id));
   const existingUrls = new Set(relays.map((r) => r.url));
   for (const def of DEFAULT_RELAYS) {

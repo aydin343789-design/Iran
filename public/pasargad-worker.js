@@ -71,37 +71,49 @@ self.addEventListener('fetch', (event) => {
     })());
   }
 });
-// Web Push from the Pasargad cloud relay: content-free "new message" notification.
+// Web Push from the Iran cloud relay: content-free "new message" / long-range notification.
 self.addEventListener('push', (event) => {
   let data = {};
   try { data = event.data ? event.data.json() : {}; } catch { data = {}; }
-  const title = (data && typeof data.title === 'string' && data.title) || 'پاسارگاد';
+  const isHigh = data && (data.priority === 'high' || data.priority === 'urgent');
+  const title = (data && typeof data.title === 'string' && data.title) || (isHigh ? 'اعلان دوربرد ایران' : 'ایران');
   const body = (data && typeof data.body === 'string' && data.body) || 'برای شما پیام جدید آمده است';
+  const chatId = data && typeof data.chatId === 'string' ? data.chatId : '';
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-    windows.forEach((client) => client.postMessage({ type: 'INBOX_PULL' }));
-    if (windows.some((client) => client.visibilityState === 'visible')) return;
+    windows.forEach((client) => client.postMessage({ type: 'INBOX_PULL', chatId }));
+    if (!isHigh && windows.some((client) => client.visibilityState === 'visible')) return;
     await self.registration.showNotification(title, {
       body,
       icon: new URL('images/icon-192.png', root).href,
       badge: new URL('images/icon-192.png', root).href,
       dir: 'rtl',
       lang: 'fa',
-      tag: 'pasargad-inbox',
+      tag: isHigh ? 'iran-long-range' : 'iran-inbox',
+      requireInteraction: Boolean(isHigh),
       renotify: true,
-      data: { url: new URL('?inbox=1', root).href },
+      vibrate: isHigh ? [220, 90, 220, 90, 320] : [80, 40, 80],
+      actions: [
+        { action: 'open', title: 'مشاهده پیام' },
+        { action: 'dismiss', title: 'بستن' },
+      ],
+      data: { chatId, url: new URL(chatId ? `?chat=${encodeURIComponent(chatId)}` : '?inbox=1', root).href },
     });
   })());
 });
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const target = (event.notification.data && event.notification.data.url) || root;
+  if (event.action === 'dismiss') return;
+  const info = event.notification.data || {};
+  const target = info.url || root;
+  const chatId = info.chatId || '';
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     const existing = windows[0];
     if (existing) {
-      existing.postMessage({ type: 'INBOX_PULL' });
+      existing.postMessage({ type: 'INBOX_PULL', chatId });
+      if (chatId) existing.postMessage({ type: 'OPEN_CHAT', chatId });
       if ('focus' in existing) await existing.focus();
       return;
     }

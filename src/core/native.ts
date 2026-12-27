@@ -64,8 +64,22 @@ interface PasargadNativeApi {
   getInfo(): Promise<{ versionCode: number; versionName: string; packageName: string; sdk: number }>;
   checkNotificationPermission(): Promise<{ granted: boolean }>;
   requestNotificationPermission(): Promise<{ granted: boolean }>;
-  showNotification(options: { title: string; body: string; chatId?: string }): Promise<{ shown: boolean }>;
+  showNotification(options: {
+    title: string;
+    body: string;
+    chatId?: string;
+    route?: string;
+    priority?: 'normal' | 'high';
+    eventId?: string;
+  }): Promise<{ shown: boolean }>;
   clearNotifications(options: { chatId: string }): Promise<void>;
+  getOfflineStatus?(): Promise<{
+    pendingOutbox: number;
+    dtnBundles: number;
+    missedAlerts: number;
+    notificationsGranted: boolean;
+  }>;
+  flushOutbox?(): Promise<void>;
   startKeepAlive(options?: { title?: string; body?: string }): Promise<{ running: boolean }>;
   stopKeepAlive(): Promise<{ running: boolean }>;
   startMeshService?(options: { nodeId: string }): Promise<{ running: boolean }>;

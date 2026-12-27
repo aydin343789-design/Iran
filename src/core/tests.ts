@@ -42,6 +42,19 @@ import { readCyrusEngagement } from './cyrus';
 import { mergeConnectSnapshot } from './connectChat';
 import { rankRelaysByRegionAndLatency } from './relayProbe';
 import {
+  clearMissedAlerts,
+  formatAlertRouteLabel,
+  markAllMissedAlertsRead,
+  readMissedAlerts,
+  recordMissedAlert,
+} from './notifications';
+import {
+  buildCssFilter,
+  findSlideAtTime,
+  parseStoryboardJson,
+  totalTimelineDuration,
+} from './mediaStudio';
+import {
   signChannelSubscription,
   signUsernameClaim,
   verifyChannelSubscription,
@@ -1308,6 +1321,93 @@ export function runAllSecurityTests(): SecurityTestResult[] {
       details: [
         `ایزوله‌سازی کانال شخصی تلگرام: ${isolatedOk ? 'موفق' : 'خطا'}`,
         `رتبه‌بندی بر اساس سریع‌ترین پینگ (اروپا ۶۲ms اول): ${rankOk ? 'موفق' : 'خطا'}`,
+      ],
+    });
+  }
+
+  // Test 24: Offline Long-Range Alert Queue & Route Labels
+  {
+    const t0 = performance.now();
+    clearMissedAlerts();
+    recordMissedAlert({
+      id: 'lr-1',
+      chatId: 'ch-pasargad-official',
+      title: 'اعلان اضطراری',
+      body: 'پیام آزمایشی دوربرد',
+      route: 'dtn',
+      priority: 'high',
+    });
+    // Duplicate must not be inserted twice
+    recordMissedAlert({
+      id: 'lr-1',
+      chatId: 'ch-pasargad-official',
+      title: 'اعلان اضطراری',
+      body: 'پیام آزمایشی دوربرد',
+      route: 'dtn',
+      priority: 'high',
+    });
+    const list = readMissedAlerts();
+    const afterRead = markAllMissedAlertsRead();
+    const bleLabel = formatAlertRouteLabel('ble-gatt');
+    const wifiLabel = formatAlertRouteLabel('wifi-direct');
+    const dtnLabel = formatAlertRouteLabel('dtn');
+    const passed =
+      list.length === 1 &&
+      list[0].priority === 'high' &&
+      !list[0].read &&
+      afterRead.every((a) => a.read) &&
+      bleLabel.includes('BLE') &&
+      wifiLabel.includes('Wi-Fi') &&
+      dtnLabel.includes('DTN');
+    clearMissedAlerts();
+    results.push({
+      id: 'offline-long-range-alert-queue',
+      stage: 'مرحله ۲۲ · اعلان‌های دوربرد',
+      title: 'صف اعلان‌های آفلاین، ضدتکرار و برچسب مسیر',
+      description: 'اعلان‌های آفلاین با برچسب دقیق مسیر (BLE/Wi-Fi Direct/DTN) ذخیره می‌شوند و رویداد تکراری دوبار ثبت نمی‌شود.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `ثبت ضدتکرار (انتظار ۱): ${list.length}`,
+        `برچسب مسیرها: ${bleLabel} | ${wifiLabel} | ${dtnLabel}`,
+      ],
+    });
+  }
+
+  // Test 25: Creator Studio Timeline, Filter & AI Storyboard Parser
+  {
+    const t0 = performance.now();
+    const parsedScenes = parseStoryboardJson('```json\n{"scenes":[{"title":"ایران","subtitle":"پیام‌رسان آفلاین","durationSec":5,"template":"ocean"},{"title":"مش","subtitle":"بلوتوث و وای‌فای","durationSec":3,"template":"invalid_tpl"}]}\n```');
+    const slides = parsedScenes.map((s, idx) => ({
+      id: `s-${idx}`,
+      kind: 'template' as const,
+      template: s.template,
+      title: s.title,
+      subtitle: s.subtitle,
+      textColor: '#ffffff',
+      textPosition: 'center' as const,
+      fontSize: 44,
+      durationSec: s.durationSec,
+    }));
+    const dur = totalTimelineDuration(slides);
+    const at6 = findSlideAtTime(slides, 6);
+    const filterCss = buildCssFilter({ filter: 'cinematic', brightness: 110, contrast: 120, saturation: 90 });
+    const passed =
+      parsedScenes.length === 2 &&
+      parsedScenes[1].template === 'ocean' &&
+      dur === 8 &&
+      at6?.index === 1 &&
+      filterCss.includes('brightness(1.10)');
+    results.push({
+      id: 'creator-studio-timeline-and-ai-parser',
+      stage: 'مرحله ۲۳ · استودیو ادیتور',
+      title: 'تایم‌لاین ویدئو، فیلتر تصویر و تجزیه‌گر سناریوی هوشمند',
+      description: 'محاسبهٔ دقیق مدت زمان اسلایدها، مکان‌یابی پخش، ساخت فیلتر رنگ و پاک‌سازی امن خروجی JSON هوش مصنوعی.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `مدت کل تایم‌لاین: ${dur} ثانیه (اسلاید در ثانیه ۶: شماره ${at6 ? at6.index + 1 : '—'})`,
+        `فیلتر سینمایی: ${filterCss}`,
       ],
     });
   }

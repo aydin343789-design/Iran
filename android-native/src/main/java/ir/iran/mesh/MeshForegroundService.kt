@@ -21,11 +21,14 @@ class MeshForegroundService : Service() {
         const val NOTIFICATION_ID = 4100
         const val ACTION_START = "ir.iran.mesh.START"
         const val ACTION_STOP = "ir.iran.mesh.STOP"
+        const val ACTION_FLUSH_OUTBOX = "ir.iran.mesh.FLUSH_OUTBOX"
     }
 
     private lateinit var db: MeshDatabase
+    private var router: IranMeshRouter? = null
     private var bleEngine: BleMeshEngine? = null
     private var wifiDirectEngine: WifiDirectMeshEngine? = null
+    @Volatile private var groupOwnerIp: String? = null
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -35,6 +38,7 @@ class MeshForegroundService : Service() {
                     bleEngine?.setLowPowerMode(false)
                     wifiDirectEngine?.discoverPeers()
                     db.pruneExpired()
+                    flushPendingOutbox()
                 }
             }
         }
@@ -44,6 +48,7 @@ class MeshForegroundService : Service() {
         super.onCreate()
         db = MeshDatabase(this)
         createChannel()
+        IranAlertNotifier.ensureChannels(this)
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
@@ -52,14 +57,21 @@ class MeshForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopEngines()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopEngines()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_FLUSH_OUTBOX -> {
+                flushPendingOutbox()
+                return START_STICKY
+            }
         }
 
         val nodeId = intent?.getStringExtra("nodeId") ?: "00000000"
+        if (router == null) router = IranMeshRouter(db, nodeId)
         startForeground(NOTIFICATION_ID, buildNotification("شبکه مش آفلاین ایران فعال است"))
         startEngines(nodeId)
         return START_STICKY
@@ -75,10 +87,11 @@ class MeshForegroundService : Service() {
                 },
                 onPeerState = { addr, connected ->
                     MeshNativePlugin.emitPeerEvent("ble-gatt", "", addr, 0, connected)
-                    updateNotification("اتصالات BLE: ${bleEngine?.connectedPeerCount() ?: 0}")
+                    updateNotification("اتصالات BLE: ${bleEngine?.connectedPeerCount() ?: 0} · صف: ${db.getPendingOutboxCount()}")
+                    if (connected) flushPendingOutbox()
                 },
                 onPacketReceived = { from, bytes ->
-                    MeshNativePlugin.emitPacketEvent("ble-gatt", from, bytes)
+                    handleIncomingMeshPayload("ble-gatt", from, bytes)
                 },
                 onError = { code, msg ->
                     MeshNativePlugin.emitErrorEvent("ble-gatt", code, msg)
@@ -96,10 +109,12 @@ class MeshForegroundService : Service() {
                     }
                 },
                 onGroupState = { formed, isOwner, ownerIp ->
+                    groupOwnerIp = ownerIp
                     MeshNativePlugin.emitGroupEvent(formed, isOwner, ownerIp)
+                    if (formed) flushPendingOutbox()
                 },
                 onPacketReceived = { fromIp, bytes ->
-                    MeshNativePlugin.emitPacketEvent("wifi-direct", fromIp, bytes)
+                    handleIncomingMeshPayload("wifi-direct", fromIp, bytes)
                 },
                 onTransferProgress = { id, received, total ->
                     db.updateTransferOffset(id, "receive", total, received, "")
@@ -113,11 +128,74 @@ class MeshForegroundService : Service() {
         }
     }
 
+    private fun handleIncomingMeshPayload(medium: String, from: String, bytes: ByteArray) {
+        val parsed = router?.parseAndShouldForward(bytes)
+        if (parsed != null) {
+            val (packet, shouldForward) = parsed
+            MeshNativePlugin.emitPacketEvent(medium, from, packet.payload)
+
+            val isUrgent = packet.priority >= IranMeshRouter.PRIORITY_LONG_RANGE
+            val eventId = "$medium:${packet.senderIdHex}:${packet.packetIdHex}"
+            val title = if (isUrgent) "اعلان دوربرد اضطراری ایران" else "پیام آفلاین جدید در ایران"
+            val body = "بستهٔ رمزنگاری‌شده از مسیر ${if (medium == "wifi-direct") "Wi-Fi Direct" else "BLE"} دریافت شد."
+            db.recordMissedAlert(eventId, "", title, body, medium, if (isUrgent) "high" else "normal")
+            IranAlertNotifier.showIncomingAlert(
+                context = this,
+                title = title,
+                body = body,
+                chatId = null,
+                route = medium,
+                priority = if (isUrgent) "high" else "normal",
+                eventId = eventId
+            )
+
+            // Re-broadcast multi-hop frame if hopLimit > 0
+            if (shouldForward) {
+                val serialized = router?.serialize(packet) ?: return
+                groupOwnerIp?.let { ip ->
+                    if (ip != from) wifiDirectEngine?.sendEncryptedMessage(ip, serialized) {}
+                }
+                bleEngine?.broadcastEncrypted(serialized, packet.packetIdHex.hashCode())
+            }
+            return
+        }
+
+        // Raw non-wrapped encrypted packet fallback
+        MeshNativePlugin.emitPacketEvent(medium, from, bytes)
+    }
+
+    private fun flushPendingOutbox() {
+        val rows = db.listPendingOutbox(20)
+        if (rows.isEmpty()) return
+        val hasWifi = !groupOwnerIp.isNullOrBlank()
+        val hasBle = (bleEngine?.connectedPeerCount() ?: 0) > 0
+        if (!hasWifi && !hasBle) return
+
+        for (row in rows) {
+            val raw = runCatching { android.util.Base64.decode(row.wireCipher, android.util.Base64.NO_WRAP) }.getOrNull() ?: continue
+            val chosen = router?.chooseMedium(raw.size, hasWifi, hasBle) ?: IranMeshRouter.ChosenMedium.DTN_OUTBOX
+            when (chosen) {
+                IranMeshRouter.ChosenMedium.WIFI_DIRECT -> {
+                    val ip = groupOwnerIp ?: continue
+                    wifiDirectEngine?.sendEncryptedMessage(ip, raw) { ok ->
+                        if (ok) db.markOutboxDelivered(row.id)
+                    }
+                }
+                IranMeshRouter.ChosenMedium.BLE_GATT -> {
+                    val sent = bleEngine?.broadcastEncrypted(raw, row.id.hashCode()) ?: false
+                    if (sent) db.markOutboxDelivered(row.id)
+                }
+                IranMeshRouter.ChosenMedium.DTN_OUTBOX -> { /* keep queued */ }
+            }
+        }
+    }
+
     private fun stopEngines() {
         bleEngine?.stop()
         bleEngine = null
         wifiDirectEngine?.stop()
         wifiDirectEngine = null
+        groupOwnerIp = null
     }
 
     private fun isLowBattery(): Boolean {

@@ -356,6 +356,16 @@ class BleMeshEngine(
         return false
     }
 
+    fun broadcastEncrypted(encryptedPayload: ByteArray, msgId: Int): Boolean {
+        val targets = (activeGatts.keys + serverSubscribed).distinct()
+        if (targets.isEmpty()) return false
+        var any = false
+        for (addr in targets) {
+            if (sendEncrypted(addr, msgId, encryptedPayload)) any = true
+        }
+        return any
+    }
+
     private fun drainWriteQueue() {
         if (writeInFlight) return
         val next = writeQueue.poll() ?: return
@@ -373,6 +383,10 @@ class BleMeshEngine(
 
     private fun handleIncomingChunk(fromAddress: String, frame: ByteArray) {
         if (frame.size < HEADER_BYTES || frame.size > MAX_CHUNK_BYTES) return
+        val now = System.currentTimeMillis()
+        if (incomingBuffers.size > 32) {
+            incomingBuffers.entries.removeIf { now - it.value.startedAt > 90_000L }
+        }
         val buf = ByteBuffer.wrap(frame)
         val msgId = buf.int
         val seq = buf.short.toInt() and 0xffff

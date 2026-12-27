@@ -49,6 +49,43 @@ object MeshNativePlugin {
         context.startService(intent)
     }
 
+    fun flushOutbox(context: Context) {
+        val intent = Intent(context, MeshForegroundService::class.java).apply {
+            action = MeshForegroundService.ACTION_FLUSH_OUTBOX
+        }
+        context.startService(intent)
+    }
+
+    fun checkNotificationPermission(context: Context): Boolean =
+        IranAlertNotifier.isPermissionGranted(context)
+
+    fun showNotification(
+        context: Context,
+        title: String,
+        body: String,
+        chatId: String? = null,
+        route: String = "mesh",
+        priority: String = "normal",
+        eventId: String? = null
+    ): Boolean = IranAlertNotifier.showIncomingAlert(context, title, body, chatId, route, priority, eventId)
+
+    fun clearNotifications(context: Context, chatId: String) {
+        IranAlertNotifier.clearChatNotifications(context, chatId)
+    }
+
+    fun getOfflineStatusJson(context: Context): String {
+        val db = MeshDatabase(context)
+        return try {
+            val outbox = db.getPendingOutboxCount()
+            val dtn = db.getDtnCount()
+            val alerts = db.listUnseenAlerts(100).size
+            val notifOk = IranAlertNotifier.isPermissionGranted(context)
+            """{"pendingOutbox":$outbox,"dtnBundles":$dtn,"missedAlerts":$alerts,"notificationsGranted":$notifOk}"""
+        } finally {
+            db.close()
+        }
+    }
+
     fun sealPrivateKey(plaintextBase64: String): String =
         KeystoreCryptoVault.sealSecret(Base64.decode(plaintextBase64, Base64.NO_WRAP))
 

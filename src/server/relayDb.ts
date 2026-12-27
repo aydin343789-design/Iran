@@ -259,6 +259,14 @@ export class PersistentRelayDb {
         PRIMARY KEY (channel_id, pubkey)
       );
       CREATE INDEX IF NOT EXISTS idx_chsub_channel_active ON channel_subscribers(channel_id, active);
+
+      CREATE TABLE IF NOT EXISTS personal_relays (
+        node_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        region TEXT NOT NULL DEFAULT 'me',
+        created_at INTEGER NOT NULL,
+        built_in INTEGER NOT NULL DEFAULT 0
+      );
     `);
 
     const seedMetric = this.db.prepare(
@@ -266,6 +274,28 @@ export class PersistentRelayDb {
     );
     for (const name of ['packets_forwarded', 'duplicates_suppressed', 'nostr_events_relayed', 'bundles_rejected']) {
       seedMetric.run(name);
+    }
+
+    const seedRelay = this.db.prepare(
+      'INSERT OR IGNORE INTO personal_relays (node_id, name, region, created_at, built_in) VALUES (?, ?, ?, ?, 1)'
+    );
+    const now = Date.now();
+    const builtInRelays: Array<[string, string, string]> = [
+      ['iran-tehran', 'رله شخصی تهران (اصلی)', 'me'],
+      ['iran-mashhad', 'رله شخصی مشهد (شرق)', 'me'],
+      ['iran-isfahan', 'رله شخصی اصفهان (مرکز)', 'me'],
+      ['iran-shiraz', 'رله شخصی شیراز (جنوب)', 'me'],
+      ['iran-tabriz', 'رله شخصی تبریز (شمال‌غرب)', 'me'],
+      ['iran-ahvaz', 'رله شخصی اهواز (جنوب‌غرب)', 'me'],
+      ['iran-rasht', 'رله شخصی رشت (شمال)', 'me'],
+      ['iran-karaj', 'رله شخصی کرج (البرز)', 'me'],
+      ['iran-yazd', 'رله شخصی یزد (فلات مرکزی)', 'me'],
+      ['iran-kerman', 'رله شخصی کرمان (جنوب‌شرق)', 'me'],
+      ['iran-bandar', 'رله شخصی بندرعباس (خلیج فارس)', 'me'],
+      ['iran-kermanshah', 'رله شخصی کرمانشاه (غرب)', 'me'],
+    ];
+    for (const [id, name, region] of builtInRelays) {
+      seedRelay.run(id, name, region, now);
     }
   }
 
@@ -562,6 +592,87 @@ export class PersistentRelayDb {
       )
       .all(channelId, Math.min(2000, Math.max(1, limit))) as Array<{ pubkey: string }>;
     return { count, subscribers: rows.map((r) => r.pubkey) };
+  }
+
+  // -------------------------------------------------------------------------
+  // Real Persistent Personal Blind Relay Nodes (HTTP Push/Pull + WS fan-out)
+  // -------------------------------------------------------------------------
+  listPersonalRelays(): Array<{
+    nodeId: string;
+    name: string;
+    region: string;
+    createdAt: number;
+    builtIn: boolean;
+    storedCount: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT r.node_id AS nodeId, r.name, r.region, r.created_at AS createdAt, r.built_in AS builtIn,
+                (SELECT COUNT(*) FROM blind_envelopes e WHERE e.topic LIKE ('pr:' || r.node_id || ':%')) AS storedCount
+         FROM personal_relays r
+         ORDER BY r.built_in DESC, r.created_at DESC`
+      )
+      .all() as Array<{ nodeId: string; name: string; region: string; createdAt: number; builtIn: number; storedCount: number }>;
+    return rows.map((r) => ({
+      nodeId: r.nodeId,
+      name: r.name,
+      region: r.region,
+      createdAt: r.createdAt,
+      builtIn: Boolean(r.builtIn),
+      storedCount: Number(r.storedCount || 0),
+    }));
+  }
+
+  getPersonalRelay(nodeId: string): { nodeId: string; name: string; region: string; createdAt: number; builtIn: boolean; storedCount: number } | null {
+    if (!/^[a-z0-9-]{3,48}$/.test(nodeId)) return null;
+    const row = this.db
+      .prepare(
+        `SELECT r.node_id AS nodeId, r.name, r.region, r.created_at AS createdAt, r.built_in AS builtIn,
+                (SELECT COUNT(*) FROM blind_envelopes e WHERE e.topic LIKE ('pr:' || r.node_id || ':%')) AS storedCount
+         FROM personal_relays r WHERE r.node_id = ?`
+      )
+      .get(nodeId) as { nodeId: string; name: string; region: string; createdAt: number; builtIn: number; storedCount: number } | undefined;
+    if (!row) return null;
+    return {
+      nodeId: row.nodeId,
+      name: row.name,
+      region: row.region,
+      createdAt: row.createdAt,
+      builtIn: Boolean(row.builtIn),
+      storedCount: Number(row.storedCount || 0),
+    };
+  }
+
+  createPersonalRelay(params: { name: string; region?: string; nodeId?: string }): {
+    nodeId: string;
+    name: string;
+    region: string;
+    createdAt: number;
+    builtIn: boolean;
+    storedCount: number;
+  } {
+    const cleanName = String(params.name || '').trim().slice(0, 64) || 'رله شخصی';
+    const allowedRegions = new Set(['me', 'eu', 'asia', 'us', 'global']);
+    const region = allowedRegions.has(String(params.region || 'me')) ? String(params.region) : 'me';
+    const requested = String(params.nodeId || '').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 40);
+    const rand = bytesToHex(sha256(utf8ToBytes(`${Date.now()}-${Math.random()}-${cleanName}`))).slice(0, 10);
+    const nodeId = requested && requested.length >= 4 ? `p-${requested}-${rand.slice(0, 4)}` : `p-${rand}`;
+    const createdAt = Date.now();
+    this.db
+      .prepare('INSERT INTO personal_relays (node_id, name, region, created_at, built_in) VALUES (?, ?, ?, ?, 0)')
+      .run(nodeId, cleanName, region, createdAt);
+    return { nodeId, name: cleanName, region, createdAt, builtIn: false, storedCount: 0 };
+  }
+
+  deletePersonalRelay(nodeId: string): boolean {
+    if (!/^[a-z0-9-]{3,48}$/.test(nodeId)) return false;
+    const row = this.db
+      .prepare('SELECT built_in AS builtIn FROM personal_relays WHERE node_id = ?')
+      .get(nodeId) as { builtIn: number } | undefined;
+    if (!row || row.builtIn) return false;
+    this.db.prepare('DELETE FROM personal_relays WHERE node_id = ?').run(nodeId);
+    this.db.prepare("DELETE FROM blind_envelopes WHERE topic LIKE ?").run(`pr:${nodeId}:%`);
+    return true;
   }
 
   close() {

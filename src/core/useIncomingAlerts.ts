@@ -3,13 +3,16 @@ import { useEffect, useRef, type RefObject } from 'react';
 import {
   claimNotificationEvent,
   playMessageSound,
+  recordMissedAlert,
   setAppBadge,
   showSystemNotification,
+  type AlertPriority,
 } from './notifications';
 import { toFaDigits } from './encoding';
 import type { ChatMessage, GerehAppState } from './types';
 
 const DAY = 24 * 60 * 60 * 1000;
+const OFFICIAL_CHANNEL_IDS = new Set(['ch-pasargad-official', 'ch-pasargad-public']);
 
 function preview(message: ChatMessage) {
   if (message.text?.trim()) return message.text.trim().slice(0, 140);
@@ -26,6 +29,7 @@ export interface IncomingAlertBanner {
   senderName: string;
   previewText: string;
   transport?: string;
+  priority?: AlertPriority;
 }
 
 export function useIncomingAlerts(
@@ -92,28 +96,44 @@ export function useIncomingAlerts(
       const last = list[list.length - 1];
       if (!claimNotificationEvent(`msg:${last.id}`)) continue;
 
+      const isOfficial = OFFICIAL_CHANNEL_IDS.has(chat.id) || (chat.channelId ? OFFICIAL_CHANNEL_IDS.has(chat.channelId) : false);
+      const priority: AlertPriority = isOfficial ? 'high' : 'normal';
+      const title = state.settings.notificationPreview
+        ? (isOfficial ? `${chat.title} · اعلان دوربرد` : chat.title)
+        : 'ایران';
+
       const textPreview = state.settings.notificationPreview
         ? `${chat.kind === 'group' ? `${last.senderName}: ` : ''}${preview(last)}${list.length > 1 ? ` (+${toFaDigits(list.length - 1)})` : ''}`
         : 'پیام رمزنگاری‌شده جدید دریافت شد';
 
-      // Always send in-app banner + sound when user isn't currently looking at that chat
+      // Always persist missed alert when user isn't currently viewing this chat
       if (activeChatId.current !== chatId || hidden) {
-        playMessageSound();
+        recordMissedAlert({
+          id: `msg:${last.id}`,
+          chatId,
+          title,
+          body: textPreview,
+          route: last.transport,
+          priority,
+          timestamp: last.timestamp,
+        });
+        playMessageSound(priority);
         onBannerRef.current?.({
           chatId,
-          title: state.settings.notificationPreview ? chat.title : 'ایران',
+          title,
           senderName: last.senderName,
           previewText: textPreview,
           transport: last.transport,
+          priority,
         });
       }
 
-      // System OS notification when hidden OR user enabled system notifications
-      if (hidden && state.settings.systemNotifications !== false) {
+      // System OS / native bridge notification when hidden or high-priority long-range alert
+      if ((hidden || isOfficial) && state.settings.systemNotifications !== false) {
         void showSystemNotification(
           state.settings.notificationPreview ? `${chat.title} · ایران` : 'ایران',
           textPreview,
-          { tag: chatId, onClickChat: chatId }
+          { tag: chatId, onClickChat: chatId, route: last.transport, priority }
         );
       }
     }

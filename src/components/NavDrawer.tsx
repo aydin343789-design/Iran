@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   BookOpen,
+  Clapperboard,
   Copy,
   KeyRound,
   Lock,
@@ -32,6 +33,7 @@ interface NavDrawerProps {
   onOpenCreateGroup: () => void;
   onOpenCreateChannel: () => void;
   onOpenSettings: () => void;
+  onOpenStudio?: () => void;
   onLockNow: () => void;
   onOpenHelp: () => void;
   onOpenContact: () => void;
@@ -53,6 +55,7 @@ export const NavDrawer: React.FC<NavDrawerProps> = ({
   onOpenCreateGroup,
   onOpenCreateChannel,
   onOpenSettings,
+  onOpenStudio,
   onLockNow,
   onOpenHelp,
   onOpenContact,
@@ -137,6 +140,15 @@ export const NavDrawer: React.FC<NavDrawerProps> = ({
             label="کانال جدید"
             onClick={() => run(onOpenCreateChannel)}
           />
+          {onOpenStudio && (
+            <DrawerRow
+              icon={<Clapperboard size={19} />}
+              label="استودیو ادیتور (ویدئو و هوش مصنوعی)"
+              hint="جدید"
+              hintColor="var(--tg-accent)"
+              onClick={() => run(onOpenStudio)}
+            />
+          )}
 
           <div className="my-2 border-t" style={{ borderColor: 'var(--tg-border)' }} />
 

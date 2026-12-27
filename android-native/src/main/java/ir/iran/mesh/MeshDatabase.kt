@@ -14,8 +14,26 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
 
     companion object {
         const val DB_NAME = "iran_mesh_store_v1.db"
-        const val DB_VERSION = 1
+        const val DB_VERSION = 2
     }
+
+    data class OutboxRow(
+        val id: String,
+        val mailboxTag: String,
+        val wireCipher: String,
+        val priority: Int,
+        val retryCount: Int
+    )
+
+    data class MissedAlertRow(
+        val eventId: String,
+        val chatId: String,
+        val title: String,
+        val body: String,
+        val route: String,
+        val priority: String,
+        val createdAt: Long
+    )
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""
@@ -67,10 +85,30 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
                 expires_at INTEGER NOT NULL
             )
         """)
+
+        createMissedAlertsTable(db)
+    }
+
+    private fun createMissedAlertsTable(db: SQLiteDatabase) {
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS missed_alerts (
+                event_id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                route TEXT NOT NULL,
+                priority TEXT NOT NULL,
+                seen INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            )
+        """)
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_alerts_seen ON missed_alerts(seen, created_at)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Additive schema migrations go here without wiping undelivered queue
+        if (oldVersion < 2) {
+            createMissedAlertsTable(db)
+        }
     }
 
     fun markSeenIfNew(dedupKey: String, ttlMs: Long = 3_600_000L): Boolean {
@@ -113,6 +151,95 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
         writableDatabase.insertWithOnConflict("outbox_queue", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
     }
 
+    fun listPendingOutbox(limit: Int = 40): List<OutboxRow> {
+        val now = System.currentTimeMillis()
+        val rows = mutableListOf<OutboxRow>()
+        val cursor = readableDatabase.rawQuery(
+            "SELECT id, mailbox_tag, wire_cipher, priority, retry_count FROM outbox_queue WHERE status = 'queued' AND next_retry_at <= ? ORDER BY priority DESC, created_at ASC LIMIT ?",
+            arrayOf(now.toString(), limit.toString())
+        )
+        cursor.use {
+            while (it.moveToNext()) {
+                rows.add(
+                    OutboxRow(
+                        id = it.getString(0),
+                        mailboxTag = it.getString(1),
+                        wireCipher = it.getString(2),
+                        priority = it.getInt(3),
+                        retryCount = it.getInt(4)
+                    )
+                )
+            }
+        }
+        return rows
+    }
+
+    fun markOutboxDelivered(id: String) {
+        val cv = ContentValues().apply { put("status", "delivered") }
+        writableDatabase.update("outbox_queue", cv, "id = ?", arrayOf(id))
+    }
+
+    fun recordMissedAlert(
+        eventId: String,
+        chatId: String,
+        title: String,
+        body: String,
+        route: String,
+        priority: String
+    ) {
+        val cv = ContentValues().apply {
+            put("event_id", eventId)
+            put("chat_id", chatId)
+            put("title", title)
+            put("body", body)
+            put("route", route)
+            put("priority", priority)
+            put("seen", 0)
+            put("created_at", System.currentTimeMillis())
+        }
+        writableDatabase.insertWithOnConflict("missed_alerts", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+    }
+
+    fun listUnseenAlerts(limit: Int = 50): List<MissedAlertRow> {
+        val rows = mutableListOf<MissedAlertRow>()
+        val cursor = readableDatabase.rawQuery(
+            "SELECT event_id, chat_id, title, body, route, priority, created_at FROM missed_alerts WHERE seen = 0 ORDER BY created_at DESC LIMIT ?",
+            arrayOf(limit.toString())
+        )
+        cursor.use {
+            while (it.moveToNext()) {
+                rows.add(
+                    MissedAlertRow(
+                        eventId = it.getString(0),
+                        chatId = it.getString(1),
+                        title = it.getString(2),
+                        body = it.getString(3),
+                        route = it.getString(4),
+                        priority = it.getString(5),
+                        createdAt = it.getLong(6)
+                    )
+                )
+            }
+        }
+        return rows
+    }
+
+    fun markAllAlertsSeen() {
+        val cv = ContentValues().apply { put("seen", 1) }
+        writableDatabase.update("missed_alerts", cv, "seen = 0", null)
+    }
+
+    fun getPendingOutboxCount(): Int {
+        val cursor = readableDatabase.rawQuery("SELECT COUNT(*) FROM outbox_queue WHERE status = 'queued'", null)
+        return cursor.use { if (it.moveToFirst()) it.getInt(0) else 0 }
+    }
+
+    fun getDtnCount(): Int {
+        val now = System.currentTimeMillis()
+        val cursor = readableDatabase.rawQuery("SELECT COUNT(*) FROM dtn_bundles WHERE expires_at > ?", arrayOf(now.toString()))
+        return cursor.use { if (it.moveToFirst()) it.getInt(0) else 0 }
+    }
+
     fun updateTransferOffset(transferId: String, direction: String, totalBytes: Long, offset: Long, sha256: String) {
         val cv = ContentValues().apply {
             put("transfer_id", transferId)
@@ -144,6 +271,8 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
             arrayOf(now.toString())
         )
         removed += writableDatabase.delete("seen_packets", "expires_at <= ?", arrayOf(now.toString()))
+        val oldAlertsCutoff = now - 30L * 24 * 60 * 60 * 1000L
+        removed += writableDatabase.delete("missed_alerts", "seen = 1 AND created_at <= ?", arrayOf(oldAlertsCutoff.toString()))
         return removed
     }
 }

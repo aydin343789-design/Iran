@@ -287,7 +287,7 @@ export interface BlindRelayNode {
   id: string;
   name: string;
   url: string;
-  kind: 'local-blind-pool' | 'google-apps-script' | 'websocket' | 'mqtt-websocket' | 'nostr-relay';
+  kind: 'local-blind-pool' | 'google-apps-script' | 'websocket' | 'mqtt-websocket' | 'nostr-relay' | 'personal-relay';
   region?: RelayRegion;
   isPublic: boolean;
   enabled: boolean;

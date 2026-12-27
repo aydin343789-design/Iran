@@ -128,10 +128,35 @@ export function probeWebSocketLatency(url: string, timeoutMs = 4500): Promise<Re
   });
 }
 
-/** Probe a batch of relay URLs concurrently (bounded) and return results map. */
+/** Measure real HTTP health RTT for personal blind relay nodes. */
+export async function probePersonalRelayLatency(url: string, timeoutMs = 4500): Promise<RelayProbeResult> {
+  const checkedAt = Date.now();
+  const healthUrl = url.endsWith('/health') ? url : `${url.replace(/\/$/, '')}/health`;
+  const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(healthUrl, { method: 'GET', signal: controller.signal });
+    const elapsed = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - start));
+    return { url, latencyMs: res.ok ? elapsed : null, reachable: res.ok, checkedAt };
+  } catch {
+    return { url, latencyMs: null, reachable: false, checkedAt };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Probe a batch of relay URLs concurrently (WebSocket + personal HTTP relays). */
 export async function probeRelayBatch(urls: string[], timeoutMs = 4500): Promise<Record<string, RelayProbeResult>> {
-  const unique = [...new Set(urls.filter((u) => /^wss?:\/\//i.test(u) && !u.includes('.invalid')))];
-  const entries = await Promise.all(unique.map(async (url) => [url, await probeWebSocketLatency(url, timeoutMs)] as const));
+  const unique = [...new Set(urls.filter((u) => (
+    (/^wss?:\/\//i.test(u) || u.startsWith('/api/v1/relay/node/')) && !u.includes('.invalid')
+  )))];
+  const entries = await Promise.all(unique.map(async (url) => {
+    const result = url.startsWith('/api/v1/relay/node/')
+      ? await probePersonalRelayLatency(url, timeoutMs)
+      : await probeWebSocketLatency(url, timeoutMs);
+    return [url, result] as const;
+  }));
   return Object.fromEntries(entries);
 }
 

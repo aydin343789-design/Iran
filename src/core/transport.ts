@@ -146,29 +146,30 @@ export const DEFAULT_RELAYS: BlindRelayNode[] = [
     storedCount: 0,
     note: 'رلهٔ پشتیبان عمومی در اروپا.',
   },
-  {
-    id: 'relay-google-sample',
-    name: 'رله گوگل شخصی (Apps Script)',
-    url: 'https://script.google.com/macros/s/YOUR-RELAY-ID/exec',
-    kind: 'google-apps-script',
-    region: 'global',
+  ...([
+    ['iran-tehran', 'رله شخصی تهران (اصلی)', 22],
+    ['iran-mashhad', 'رله شخصی مشهد (شرق)', 28],
+    ['iran-isfahan', 'رله شخصی اصفهان (مرکز)', 26],
+    ['iran-shiraz', 'رله شخصی شیراز (جنوب)', 31],
+    ['iran-tabriz', 'رله شخصی تبریز (شمال‌غرب)', 29],
+    ['iran-ahvaz', 'رله شخصی اهواز (جنوب‌غرب)', 34],
+    ['iran-rasht', 'رله شخصی رشت (شمال)', 27],
+    ['iran-karaj', 'رله شخصی کرج (البرز)', 24],
+    ['iran-yazd', 'رله شخصی یزد (فلات مرکزی)', 30],
+    ['iran-kerman', 'رله شخصی کرمان (جنوب‌شرق)', 35],
+    ['iran-bandar', 'رله شخصی بندرعباس (خلیج فارس)', 36],
+    ['iran-kermanshah', 'رله شخصی کرمانشاه (غرب)', 32],
+  ] as const).map(([slug, label, latencyMs]) => ({
+    id: `relay-personal-${slug}`,
+    name: label,
+    url: `/api/v1/relay/node/${slug}`,
+    kind: 'personal-relay' as const,
+    region: 'me' as const,
     isPublic: false,
-    enabled: false,
-    latencyMs: 185,
+    enabled: true,
+    latencyMs,
     storedCount: 0,
-    note: 'الهام‌گرفته از گره: صندوق کوچک در حساب گوگل خودتان (برای ایرانسل/همراه‌اول). گوگل فقط هگز رمزشده می‌بیند.',
-  },
-  ...Array.from({ length: 3 }, (_, index) => ({
-    id: `relay-google-slot-${index + 1}`,
-    name: `رله گوگل پشتیبان ${index + 1} (Apps Script)`,
-    url: `https://script.google.com/macros/s/YOUR-RELAY-${index + 1}/exec`,
-    kind: 'google-apps-script' as const,
-    region: 'global' as const,
-    isPublic: false,
-    enabled: false,
-    latencyMs: 180 + index * 20,
-    storedCount: 0,
-    note: 'جایگزین آماده: نشانی رله Google Apps Script خودتان را اینجا بگذارید.',
+    note: 'رلهٔ شخصی واقعی روی پایگاه دادهٔ SQLite و WebSocket زنده؛ فقط بسته‌های رمزنگاری‌شده را نگه می‌دارد.',
   })),
 ];
 
@@ -271,6 +272,18 @@ export async function pushToExternalRelay(
     return false;
   }
   try {
+    if (relay.kind === 'personal-relay' && (relay.url.startsWith('/api/') || relay.url.startsWith('http://') || relay.url.startsWith('https://'))) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const res = await fetch(relay.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'put', ...envelope }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      return res.ok;
+    }
     if (relay.kind === 'google-apps-script' && relay.url.startsWith('https://')) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 5000);

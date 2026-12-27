@@ -75,6 +75,37 @@ export const TransportRelayModal: React.FC<TransportRelayModalProps> = ({
   const [probing, setProbing] = useState(false);
   const [isPublic, setIsPublic] = useState(false);
   const [showScript, setShowScript] = useState(false);
+  const [creatingPersonal, setCreatingPersonal] = useState(false);
+
+  const createRealPersonalRelay = async () => {
+    if (creatingPersonal) return;
+    setCreatingPersonal(true);
+    try {
+      const index = relays.filter((r) => r.kind === 'personal-relay').length + 1;
+      const relayName = `رله شخصی من #${toFaDigits(index)}`;
+      const res = await fetch('/api/v1/relay/personal/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: relayName, region: region === 'auto' ? 'me' : region }),
+      });
+      const data = await res.json().catch(() => null) as { ok?: boolean; relay?: { name: string; endpoint: string } } | null;
+      if (!res.ok || !data?.ok || !data.relay) {
+        onNotify('ساخت رله شخصی روی سرور انجام نشد.');
+        return;
+      }
+      onAddRelay({
+        name: data.relay.name,
+        url: data.relay.endpoint,
+        kind: 'personal-relay',
+        isPublic: false,
+      });
+      onNotify(`رله واقعی «${data.relay.name}» ساخته و فعال شد.`);
+    } catch {
+      onNotify('اتصال به سرور برای ساخت رله شخصی برقرار نشد.');
+    } finally {
+      setCreatingPersonal(false);
+    }
+  };
 
   if (!open) return null;
 
@@ -447,6 +478,7 @@ export const TransportRelayModal: React.FC<TransportRelayModalProps> = ({
                       className="flex-1 px-3 py-2 rounded-xl border text-xs outline-none"
                       style={{ backgroundColor: 'var(--tg-bg)', borderColor: 'var(--tg-border)' }}
                     >
+                      <option value="personal-relay">رله شخصی واقعی (سرور داخلی)</option>
                       <option value="mqtt-websocket">رله عمومی MQTT WebSocket</option>
                       <option value="nostr-relay">رله عمومی Nostr (NIP-01)</option>
                       <option value="google-apps-script">رله گوگل (Apps Script)</option>
@@ -481,15 +513,25 @@ export const TransportRelayModal: React.FC<TransportRelayModalProps> = ({
                   </div>
                 </form>
               ) : (
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={creatingPersonal}
+                    onClick={() => { void createRealPersonalRelay(); }}
+                    className="flex-1 min-w-[160px] py-2.5 rounded-2xl text-xs font-bold text-white inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    style={{ backgroundColor: 'var(--tg-accent)', opacity: creatingPersonal ? 0.65 : 1 }}
+                  >
+                    <Plus size={14} />
+                    {creatingPersonal ? 'در حال ساخت…' : 'ساخت رله شخصی واقعی'}
+                  </button>
                   <button
                     type="button"
                     onClick={() => setShowAddForm(true)}
-                    className="flex-1 py-2.5 rounded-2xl text-xs font-bold border inline-flex items-center justify-center gap-1.5 cursor-pointer hover:bg-[var(--tg-bg-hover)]"
+                    className="flex-1 min-w-[140px] py-2.5 rounded-2xl text-xs font-bold border inline-flex items-center justify-center gap-1.5 cursor-pointer hover:bg-[var(--tg-bg-hover)]"
                     style={{ borderColor: 'var(--tg-border)', color: 'var(--tg-accent)' }}
                   >
                     <Plus size={14} />
-                    افزودن رله کور جدید
+                    افزودن نشانی دلخواه
                   </button>
                   <button
                     type="button"

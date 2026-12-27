@@ -3,6 +3,7 @@ import QRCode from 'qrcode';
 import {
   Activity,
   ArrowDownToLine,
+  Bell,
   Bluetooth,
   ClipboardPaste,
   Copy,
@@ -19,6 +20,7 @@ import {
   Route,
   ScrollText,
   ShieldCheck,
+  Smartphone,
   Trash2,
   X,
 } from 'lucide-react';
@@ -28,11 +30,22 @@ import { formatBytesFa, formatTimeFa, toFaDigits } from '../core/encoding';
 import type { LanMesh, MeshSnapshot } from '../core/lanMesh';
 import type { LocalRelaySnapshot } from '../core/localMeshRelay';
 import { MESH_MAX_HOP_LIMIT } from '../core/meshRouter';
+import { getMeshPlatformCapabilities } from '../core/native';
 import type { NostrPoolSnapshot } from '../core/nostrRelay';
+import {
+  clearMissedAlerts,
+  dispatchLongRangeAlert,
+  formatAlertRouteLabel,
+  getNotificationDiagnostics,
+  markAllMissedAlertsRead,
+  readMissedAlerts,
+  requestNotificationPermission,
+  type MissedOfflineAlert,
+} from '../core/notifications';
 import type { ContactCard } from '../core/types';
 import { Avatar } from './Avatar';
 
-type MeshTab = 'pair' | 'router' | 'dtn' | 'nostr';
+type MeshTab = 'pair' | 'router' | 'dtn' | 'nostr' | 'alerts';
 
 export function MeshPanel({
   open,
@@ -96,7 +109,15 @@ export function MeshPanel({
   const [working, setWorking] = useState(false);
   const [relayInput, setRelayInput] = useState('');
   const [traceTarget, setTraceTarget] = useState('');
+  const [missedAlerts, setMissedAlerts] = useState<MissedOfflineAlert[]>([]);
+  const [notifRefresh, setNotifRefresh] = useState(0);
   const connected = snapshot.peers.filter((peer) => peer.state === 'connected');
+
+  useEffect(() => {
+    if (open && tab === 'alerts') {
+      setMissedAlerts(readMissedAlerts());
+    }
+  }, [open, tab, notifRefresh]);
 
   const onCloseRef = useRef(onClose);
   useEffect(() => {
@@ -221,6 +242,9 @@ export function MeshPanel({
           </button>
           <button type="button" className={tabBtnClass(tab === 'nostr')} onClick={() => setTab('nostr')}>
             <Activity size={14} /> Nostr ({toFaDigits(nostrStatus?.connectedRelays || 0)})
+          </button>
+          <button type="button" className={tabBtnClass(tab === 'alerts')} onClick={() => setTab('alerts')}>
+            <Bell size={14} /> اعلان و اندروید
           </button>
         </div>
 
@@ -760,6 +784,149 @@ export function MeshPanel({
               </div>
             </div>
           )}
+
+          {tab === 'alerts' && (() => {
+            const notifDiag = getNotificationDiagnostics();
+            const plat = getMeshPlatformCapabilities();
+            const capItem = (label: string, ok: boolean, detail: string) => (
+              <div
+                key={label}
+                className="p-2.5 rounded-xl border flex items-center justify-between text-[11px]"
+                style={{ borderColor: 'var(--tg-border)', backgroundColor: 'var(--tg-code-bg)' }}
+              >
+                <span className="font-semibold">{label}</span>
+                <span style={{ color: ok ? 'var(--tg-green)' : 'var(--tg-text-muted)' }}>
+                  {detail}
+                </span>
+              </div>
+            );
+            return (
+              <div className="space-y-3">
+                <div className="p-3 rounded-2xl border space-y-2" style={{ borderColor: 'var(--tg-border)' }}>
+                  <div className="flex items-center gap-2 text-xs font-bold">
+                    <Smartphone size={15} style={{ color: 'var(--tg-accent)' }} />
+                    وضعیت واقعی اندروید بومی و اعلان‌های آفلاین
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    {capItem('محیط اجرا', plat.runtime === 'android-native', plat.runtime === 'android-native' ? 'APK اندروید بومی' : 'مرورگر وب')}
+                    {capItem('مجوز اعلان سیستم', notifDiag.permission === 'granted', notifDiag.permission === 'granted' ? 'فعال' : notifDiag.permission === 'denied' ? 'مسدود' : 'در انتظار اجازه')}
+                    {capItem('Service Worker پوش', notifDiag.serviceWorkerActive, notifDiag.serviceWorkerActive ? 'فعال' : 'غیرفعال')}
+                    {capItem('بلوتوث BLE', plat.nativeBle || plat.webBluetooth, plat.nativeBle ? 'GATT بومی' : plat.webBluetooth ? 'Web BLE' : 'نیاز به APK')}
+                    {capItem('Wi-Fi Direct', plat.nativeWifiDirect, plat.nativeWifiDirect ? 'P2P بومی' : 'نیاز به APK')}
+                    {capItem('لرزش و صدای هشدار', notifDiag.vibrationSupported || notifDiag.audioSupported, notifDiag.audioSupported ? 'آماده' : 'محدود')}
+                  </div>
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <button
+                      type="button"
+                      className="pas-btn pas-btn-primary pas-btn-small"
+                      onClick={() => void requestNotificationPermission().then((ok) => {
+                        setNotifRefresh((n) => n + 1);
+                        notify(ok ? 'مجوز اعلان فعال شد.' : 'اجازهٔ اعلان صادر نشد.');
+                      })}
+                    >
+                      <Bell size={14} /> فعال‌سازی اعلان
+                    </button>
+                    <button
+                      type="button"
+                      className="pas-btn pas-btn-small"
+                      onClick={() => void dispatchLongRangeAlert({
+                        id: `test-normal-${Date.now()}`,
+                        chatId: '',
+                        title: 'آزمایش اعلان آفلاین ایران',
+                        body: 'این یک اعلان آزمایشی از مسیر BLE / شبکه مش است.',
+                        route: 'ble-gatt',
+                        priority: 'normal',
+                      }).then(() => {
+                        setNotifRefresh((n) => n + 1);
+                        notify('اعلان عادی آزمایش شد.');
+                      })}
+                    >
+                      تست اعلان عادی
+                    </button>
+                    <button
+                      type="button"
+                      className="pas-btn pas-btn-small"
+                      style={{ borderColor: '#f59e0b', color: '#d97706' }}
+                      onClick={() => void dispatchLongRangeAlert({
+                        id: `test-lr-${Date.now()}`,
+                        chatId: 'ch-pasargad-official',
+                        title: 'آزمایش اعلان اضطراری دوربرد',
+                        body: 'هشدار رسمی آزمایشی از طریق مسیر چندمرحله‌ای و DTN.',
+                        route: 'dtn',
+                        priority: 'high',
+                      }).then(() => {
+                        setNotifRefresh((n) => n + 1);
+                        notify('اعلان دوربرد با صدا و لرزش اجرا شد.');
+                      })}
+                    >
+                      تست اعلان دوربرد
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <b className="text-xs">صف اعلان‌های دریافت‌شده ({toFaDigits(missedAlerts.length)})</b>
+                    {missedAlerts.length > 0 && (
+                      <div className="flex items-center gap-2 text-[10.5px]">
+                        <button
+                          type="button"
+                          className="cursor-pointer font-semibold"
+                          style={{ color: 'var(--tg-accent)' }}
+                          onClick={() => {
+                            setMissedAlerts(markAllMissedAlertsRead());
+                            notify('همه اعلان‌ها خوانده شدند.');
+                          }}
+                        >
+                          علامت‌گذاری خوانده
+                        </button>
+                        <button
+                          type="button"
+                          className="cursor-pointer text-rose-500 font-semibold"
+                          onClick={() => {
+                            clearMissedAlerts();
+                            setMissedAlerts([]);
+                          }}
+                        >
+                          پاک کردن
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  {missedAlerts.length === 0 ? (
+                    <div className="p-4 rounded-2xl border text-center text-[11px]" style={{ borderColor: 'var(--tg-border)', color: 'var(--tg-text-muted)' }}>
+                      هنوز اعلان آفلاینی در صف ثبت نشده است.
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5 max-h-56 overflow-y-auto">
+                      {missedAlerts.map((alert) => (
+                        <div
+                          key={alert.id}
+                          className="p-2.5 rounded-xl border text-[11px] space-y-1"
+                          style={{
+                            borderColor: alert.priority === 'high' ? '#f59e0b' : 'var(--tg-border)',
+                            backgroundColor: alert.read ? 'transparent' : 'var(--tg-code-bg)',
+                          }}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold truncate">{alert.title}</span>
+                            <span className="text-[9.5px] shrink-0 opacity-75">
+                              {formatAlertRouteLabel(alert.route)} · {formatTimeFa(alert.timestamp)}
+                            </span>
+                          </div>
+                          <div className="opacity-85 leading-relaxed">{alert.body}</div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="p-2.5 rounded-xl border text-[10.5px] leading-relaxed" style={{ borderColor: 'var(--tg-border)', color: 'var(--tg-text-secondary)' }}>
+                  ماژول‌های بومی Kotlin در مسیر <code>android-native/</code> شامل <code>IranAlertNotifier.kt</code> (اعلان WakeLock + سه کانال)، <code>IranMeshRouter.kt</code> (مسیریاب چندمرحله‌ای)، <code>BleMeshEngine.kt</code> و <code>WifiDirectMeshEngine.kt</code> آمادهٔ کامپایل APK هستند.
+                </div>
+              </div>
+            );
+          })()}
         </div>
       </section>
     </div>

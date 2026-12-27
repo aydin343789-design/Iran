@@ -232,6 +232,111 @@ async function startServer() {
   });
 
   // -------------------------------------------------------------------------
+  // Real Working Personal Blind Relays (SQLite WAL + live /ws/mesh fan-out)
+  // Stores zero plaintext — relays only opaque E2EE ciphertext envelopes.
+  // -------------------------------------------------------------------------
+  app.get('/api/v1/relay/personal', (_req, res) => {
+    const relays = relayDb.listPersonalRelays().map((r) => ({
+      ...r,
+      endpoint: `/api/v1/relay/node/${r.nodeId}`,
+      healthUrl: `/api/v1/relay/node/${r.nodeId}/health`,
+    }));
+    res.json({ ok: true, count: relays.length, relays });
+  });
+
+  app.post('/api/v1/relay/personal/create', (req, res) => {
+    const name = String(req.body?.name || '').trim();
+    const region = String(req.body?.region || 'me').trim();
+    const nodeId = typeof req.body?.nodeId === 'string' ? req.body.nodeId : undefined;
+    if (!name || name.length < 2) {
+      return res.status(400).json({ ok: false, error: 'نام رله شخصی را وارد کنید.' });
+    }
+    const created = relayDb.createPersonalRelay({ name, region, nodeId });
+    res.status(201).json({
+      ok: true,
+      relay: {
+        ...created,
+        endpoint: `/api/v1/relay/node/${created.nodeId}`,
+        healthUrl: `/api/v1/relay/node/${created.nodeId}/health`,
+      },
+    });
+  });
+
+  app.get('/api/v1/relay/node/:nodeId/health', (req, res) => {
+    const nodeId = String(req.params.nodeId || '');
+    const node = relayDb.getPersonalRelay(nodeId);
+    if (!node) return res.status(404).json({ ok: false, error: 'relay_not_found' });
+    res.json({
+      ok: true,
+      nodeId: node.nodeId,
+      name: node.name,
+      region: node.region,
+      storedCount: node.storedCount,
+      peers: meshClients.size,
+      ts: Date.now(),
+    });
+  });
+
+  app.get('/api/v1/relay/node/:nodeId', (req, res) => {
+    const nodeId = String(req.params.nodeId || '');
+    const node = relayDb.getPersonalRelay(nodeId);
+    if (!node) return res.status(404).json({ ok: false, error: 'relay_not_found' });
+    const mailboxTag = String(req.query.mailboxTag || '').slice(0, 128);
+    if (!mailboxTag) {
+      return res.json({ ok: true, nodeId: node.nodeId, name: node.name, storedCount: node.storedCount, envelopes: [] });
+    }
+    if (!/^[a-zA-Z0-9_:./-]+$/.test(mailboxTag)) {
+      return res.status(400).json({ ok: false, error: 'invalid_mailbox_tag' });
+    }
+    const scopedTopic = `pr:${nodeId}:${mailboxTag}`;
+    const envelopes = [
+      ...relayDb.getEnvelopesForTopic(scopedTopic),
+      ...relayDb.getEnvelopesForTopic(mailboxTag),
+    ];
+    const dedup = new Map<string, { id: string; topic: string; wire: string; ts: number }>();
+    for (const env of envelopes) {
+      const logicalId = env.id.startsWith(`${nodeId}:`) ? env.id.slice(nodeId.length + 1) : env.id;
+      if (!dedup.has(logicalId)) dedup.set(logicalId, { ...env, id: logicalId });
+    }
+    res.json({ ok: true, nodeId: node.nodeId, envelopes: [...dedup.values()] });
+  });
+
+  app.post('/api/v1/relay/node/:nodeId', (req, res) => {
+    const nodeId = String(req.params.nodeId || '');
+    const node = relayDb.getPersonalRelay(nodeId);
+    if (!node) return res.status(404).json({ ok: false, error: 'relay_not_found' });
+    const action = String(req.body?.action || 'put');
+    if (action === 'ping') {
+      return res.json({ ok: true, nodeId: node.nodeId, storedCount: node.storedCount, ts: Date.now() });
+    }
+    const id = String(req.body?.id || '').slice(0, 64);
+    const mailboxTag = String(req.body?.mailboxTag || req.body?.topic || '').slice(0, 128);
+    const wire = String(req.body?.wire || '');
+    if (!id || !mailboxTag || !wire || !/^[a-zA-Z0-9_:./-]+$/.test(mailboxTag)) {
+      return res.status(400).json({ ok: false, error: 'invalid_envelope' });
+    }
+    const scopedTopic = `pr:${nodeId}:${mailboxTag}`;
+    const storedScoped = relayDb.putBlindEnvelope(scopedTopic, `${nodeId}:${id}`, wire);
+    const storedShared = relayDb.putBlindEnvelope(mailboxTag, id, wire);
+    if (storedShared.stored && !storedShared.duplicate) {
+      relayDb.incrementMetric('packets_forwarded');
+      for (const peer of meshClients) {
+        if (peer.topics.has(mailboxTag) || peer.topics.has(scopedTopic)) {
+          safeSend(peer.socket, { op: 'envelope', topic: mailboxTag, id, wire, relayedBy: nodeId });
+        }
+      }
+    }
+    res.json({ ok: true, nodeId, stored: storedScoped.stored || storedShared.stored, duplicate: storedScoped.duplicate });
+  });
+
+  app.delete('/api/v1/relay/node/:nodeId', (req, res) => {
+    const nodeId = String(req.params.nodeId || '');
+    const removed = relayDb.deletePersonalRelay(nodeId);
+    if (!removed) return res.status(400).json({ ok: false, error: 'cannot_delete_relay' });
+    res.json({ ok: true, nodeId });
+  });
+
+  // -------------------------------------------------------------------------
   // Globally Unique Username Registry (zero private info stored/returned)
   // -------------------------------------------------------------------------
   app.get('/api/v1/usernames/check', (req, res) => {
@@ -625,7 +730,27 @@ async function startServer() {
     }
   });
 
-  // AI chat endpoint (OpenRouter user key OR server-side GEMINI_API_KEY via @google/genai)
+  // Shared server-side Gemini clients (never exposed to the browser)
+  const getGeminiKey = () => process.env.GEMINI_API_KEY?.trim() || '';
+  const sharedAi = () => {
+    const key = getGeminiKey();
+    if (!key) return null;
+    return new GoogleGenAI({
+      apiKey: key,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  };
+  const sharedAudioAi = () => {
+    const key = getGeminiKey();
+    if (!key) return null;
+    return new GoogleGenAI({
+      apiKey: key,
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  };
+
+  // AI chat endpoint (OpenRouter user key OR server-side GEMINI_API_KEY via Interactions API)
   app.post('/api/v1/ai/chat', async (req, res) => {
     const body = req.body as { model?: string; messages?: Array<{ role: string; content: string }> } | null;
     const clientKey = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
@@ -641,7 +766,7 @@ async function startServer() {
       try {
         const upstream = await fetch('https://openrouter.ai/api/v1/chat/completions', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${openRouterKey}`, 'X-Title': 'Pasargad' },
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${openRouterKey}`, 'X-Title': 'Iran' },
           body: JSON.stringify({ model, messages: body.messages, max_tokens: 1500 }),
           signal: AbortSignal.timeout(60_000),
         });
@@ -652,30 +777,238 @@ async function startServer() {
       }
     }
 
-    const geminiKey = process.env.GEMINI_API_KEY?.trim();
-    if (!geminiKey) {
-      return res.status(401).json({ error: { message: 'کلید OpenRouter تنظیم نشده است. آن را در تنظیمات → ربات‌ها وارد کنید.' } });
+    const ai = sharedAi();
+    if (!ai) {
+      return res.status(401).json({ error: { message: 'کلید هوش مصنوعی روی سرور تنظیم نشده است.' } });
     }
 
     try {
-      const ai = new GoogleGenAI({ apiKey: geminiKey });
       const systemMsg = body.messages.find((m) => m.role === 'system')?.content || '';
       const convo = body.messages
         .filter((m) => m.role !== 'system')
         .map((m) => `${m.role === 'user' ? 'کاربر' : 'دستیار'}: ${m.content}`)
         .join('\n\n');
-      const response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: convo || 'سلام',
-        config: systemMsg ? { systemInstruction: systemMsg } : undefined,
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: convo || 'سلام',
+        ...(systemMsg ? { system_instruction: systemMsg } : {}),
+        store: false,
       });
-      const text = response.text || '';
+      const text = interaction.output_text || '';
       return res.json({
+        model: 'gemini-helium',
         choices: [{ message: { role: 'assistant', content: text } }],
       });
     } catch (err) {
       console.error('Gemini proxy error:', err);
       return res.status(502).json({ error: { message: 'خطا در دریافت پاسخ از سرویس هوشمند.' } });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Admin Creator Studio server-side AI proxy routes (zero keys sent to UI)
+  // -------------------------------------------------------------------------
+  app.get('/api/v1/studio/status', (_req, res) => {
+    const gemini = Boolean(getGeminiKey());
+    const groq = Boolean(process.env.GROQ_API_KEY?.trim());
+    const openrouter = Boolean(process.env.OPENROUTER_API_KEY?.trim());
+    res.json({
+      ok: true,
+      providers: { gemini, groq, openrouter },
+      mediaModels: {
+        tts: gemini,
+        localVideoMixer: true,
+        localImagePoster: true,
+      },
+    });
+  });
+
+  app.post('/api/v1/studio/script', async (req, res) => {
+    const body = req.body as {
+      provider?: 'gemini' | 'groq' | 'openrouter';
+      task?: 'storyboard' | 'caption' | 'narration';
+      prompt?: string;
+      aspect?: string;
+      slideCount?: number;
+    } | null;
+
+    const prompt = String(body?.prompt || '').trim().slice(0, 2000);
+    if (!prompt) {
+      return res.status(400).json({ ok: false, error: 'موضوع یا توضیح را وارد کنید.' });
+    }
+
+    const provider = body?.provider === 'groq' || body?.provider === 'openrouter' ? body.provider : 'gemini';
+    const task = body?.task === 'caption' || body?.task === 'narration' ? body.task : 'storyboard';
+    const slideCount = Math.min(6, Math.max(2, Number(body?.slideCount || 4)));
+
+    const systemPrompt =
+      task === 'caption'
+        ? 'تو نویسندهٔ حرفه‌ای شبکه‌های اجتماعی فارسی هستی. فقط یک کپشن جذاب و کوتاه فارسی به همراه ۴ تا ۶ هشتگ مرتبط خروجی بده. بدون توضیحات اضافه.'
+        : task === 'narration'
+          ? 'تو گوینده و نویسندهٔ نریشن ویدئو به زبان فارسی هستی. فقط متن گویندگی روان، طبیعی و آمادهٔ خواندن (حداکثر ۶۵ کلمه) را خروجی بده. بدون عنوان یا توضیح اضافه.'
+          : `تو کارگردان ریلز فارسی هستی. دقیقاً ${slideCount} اسلاید کوتاه و جذاب برای ویدئوی ${body?.aspect || '9:16'} طراحی کن. خروجی را فقط به شکل JSON معتبر با ساختار {"scenes":[{"title":"تیتر کوتاه حداکثر ۶ کلمه","subtitle":"زیرتیتر حداکثر ۱۴ کلمه","durationSec":4,"template":"sunset|ocean|emerald|royal|minimal"}]} برگردان.`;
+
+    try {
+      if (provider === 'groq') {
+        const groqKey = process.env.GROQ_API_KEY?.trim();
+        if (!groqKey) {
+          return res.status(503).json({
+            ok: false,
+            error: 'کلید GROQ_API_KEY روی سرور تنظیم نشده است. آن را در تنظیمات محیطی سرور (Secrets / .env) قرار دهید.',
+          });
+        }
+        const upstream = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${groqKey}` },
+          body: JSON.stringify({
+            model: 'llama-3.3-70b-versatile',
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: prompt },
+            ],
+            temperature: 0.7,
+            max_tokens: 900,
+          }),
+          signal: AbortSignal.timeout(40_000),
+        });
+        const data = await upstream.json().catch(() => null) as { choices?: Array<{ message?: { content?: string } }>; error?: { message?: string } } | null;
+        if (!upstream.ok) {
+          return res.status(upstream.status).json({
+            ok: false,
+            error: data?.error?.message || `خطا از سرور Groq (${upstream.status}).`,
+          });
+        }
+        const text = data?.choices?.[0]?.message?.content?.trim() || '';
+        return res.json({ ok: true, provider: 'groq', model: 'llama-3.3-70b-versatile', task, text });
+      }
+
+      if (provider === 'openrouter') {
+        const openRouterKey = process.env.OPENROUTER_API_KEY?.trim();
+        if (!openRouterKey) {
+          return res.status(503).json({
+            ok: false,
+            error: 'کلید OPENROUTER_API_KEY روی سرور تنظیم نشده است. آن را در تنظیمات محیطی سرور قرار دهید.',
+          });
+        }
+        const upstream = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${openRouterKey}`, 'X-Title': 'Iran Studio' },
+          body: JSON.stringify({
+            model: 'openrouter/free',
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: prompt },
+            ],
+            max_tokens: 900,
+          }),
+          signal: AbortSignal.timeout(45_000),
+        });
+        const data = await upstream.json().catch(() => null) as { choices?: Array<{ message?: { content?: string } }>; error?: { message?: string } } | null;
+        if (!upstream.ok) {
+          return res.status(upstream.status).json({
+            ok: false,
+            error: data?.error?.message || `خطا از سرور OpenRouter (${upstream.status}).`,
+          });
+        }
+        const text = data?.choices?.[0]?.message?.content?.trim() || '';
+        return res.json({ ok: true, provider: 'openrouter', model: 'openrouter/free', task, text });
+      }
+
+      // Default: Google AI / Gemini via Interactions API (gemini-helium)
+      const ai = sharedAi();
+      if (!ai) {
+        return res.status(503).json({
+          ok: false,
+          error: 'کلید GEMINI_API_KEY روی سرور تنظیم نشده است. آن را در پنل Secrets سرور قرار دهید.',
+        });
+      }
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: prompt,
+        system_instruction: systemPrompt,
+        ...(task === 'storyboard'
+          ? {
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: {
+                  type: 'object',
+                  properties: {
+                    scenes: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: {
+                          title: { type: 'string' },
+                          subtitle: { type: 'string' },
+                          durationSec: { type: 'number' },
+                          template: { type: 'string' },
+                        },
+                        required: ['title', 'subtitle', 'durationSec', 'template'],
+                      },
+                    },
+                  },
+                  required: ['scenes'],
+                },
+              },
+            }
+          : {}),
+        store: false,
+      });
+      const text = interaction.output_text?.trim() || '';
+      return res.json({ ok: true, provider: 'gemini', model: 'gemini-helium', task, text });
+    } catch (err) {
+      console.error('Studio script error:', err);
+      return res.status(502).json({ ok: false, error: 'خطا در ارتباط با سرویس هوش مصنوعی.' });
+    }
+  });
+
+  app.post('/api/v1/studio/tts', async (req, res) => {
+    const body = req.body as { text?: string; voice?: string; style?: string } | null;
+    const text = String(body?.text || '').trim().slice(0, 1200);
+    if (!text) {
+      return res.status(400).json({ ok: false, error: 'متن گویندگی را وارد کنید.' });
+    }
+    const audioAi = sharedAudioAi();
+    if (!audioAi) {
+      return res.status(503).json({
+        ok: false,
+        error: 'کلید GEMINI_API_KEY روی سرور برای تولید صدا تنظیم نشده است.',
+      });
+    }
+    const allowedVoices = new Set(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
+    const voice = allowedVoices.has(String(body?.voice || '')) ? String(body?.voice) : 'Kore';
+    const style = String(body?.style || 'Clear, warm Persian narrator').slice(0, 140);
+
+    try {
+      const interaction = await audioAi.interactions.create({
+        model: 'gemini-3.8-flash-lite-tts',
+        input: [
+          {
+            type: 'text',
+            text,
+            annotations: [{ type: 'speech_metadata', style }],
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [{ language: 'fa-IR', voice }],
+        },
+        store: false,
+      });
+      const audio = interaction.output_audio;
+      if (!audio?.data) {
+        return res.status(502).json({ ok: false, error: 'خروجی صوتی از سرویس دریافت نشد.' });
+      }
+      return res.json({
+        ok: true,
+        model: 'gemini-3.8-flash-lite-tts',
+        mimeType: audio.mime_type || 'audio/wav',
+        audioBase64: audio.data,
+      });
+    } catch (err) {
+      console.error('Studio TTS error:', err);
+      return res.status(502).json({ ok: false, error: 'تولید صدای گوینده انجام نشد. سهمیه یا کلید سرور را بررسی کنید.' });
     }
   });
 
