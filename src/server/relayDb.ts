@@ -7,6 +7,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { base64UrlToBytes, bytesToHex, utf8ToBytes } from '../core/encoding.ts';
@@ -18,6 +19,7 @@ import {
   type SignedChannelSubscription,
   type SignedUsernameClaim,
 } from '../core/usernameRegistry.ts';
+import { verifyDeliveryReceipt, type MeshDeliveryReceipt, type MeshMedium } from '../core/meshRouter.ts';
 
 export interface PersistedRelayBundle {
   id: string;
@@ -265,9 +267,34 @@ export class PersistentRelayDb {
         name TEXT NOT NULL,
         region TEXT NOT NULL DEFAULT 'me',
         created_at INTEGER NOT NULL,
-        built_in INTEGER NOT NULL DEFAULT 0
+        built_in INTEGER NOT NULL DEFAULT 0,
+        owner_token_hash TEXT
       );
+
+      CREATE TABLE IF NOT EXISTS delivery_acks (
+        packet_id TEXT PRIMARY KEY,
+        sender_id TEXT NOT NULL,
+        recipient_id TEXT NOT NULL,
+        recipient_pubkey TEXT NOT NULL DEFAULT '',
+        hop_count INTEGER NOT NULL DEFAULT 1,
+        medium TEXT NOT NULL,
+        acked_at INTEGER NOT NULL,
+        sig TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ack_sender ON delivery_acks(sender_id, acked_at);
     `);
+
+    // Safe migration for pre-existing databases created before owner_token_hash / recipient_pubkey existed
+    try {
+      const cols = this.db.prepare('PRAGMA table_info(personal_relays)').all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === 'owner_token_hash')) {
+        this.db.exec('ALTER TABLE personal_relays ADD COLUMN owner_token_hash TEXT');
+      }
+      const ackCols = this.db.prepare('PRAGMA table_info(delivery_acks)').all() as Array<{ name: string }>;
+      if (!ackCols.some((c) => c.name === 'recipient_pubkey')) {
+        this.db.exec("ALTER TABLE delivery_acks ADD COLUMN recipient_pubkey TEXT NOT NULL DEFAULT ''");
+      }
+    } catch { /* ignore if table just created */ }
 
     const seedMetric = this.db.prepare(
       'INSERT OR IGNORE INTO relay_metrics (name, value) VALUES (?, 0)'
@@ -463,14 +490,16 @@ export class PersistentRelayDb {
     }>;
   }
 
-  prune(now = Date.now()): { expiredBundles: number; expiredEnvelopes: number; expiredSeen: number } {
+  prune(now = Date.now()): { expiredBundles: number; expiredEnvelopes: number; expiredSeen: number; expiredAcks: number } {
     const b = this.db.prepare('DELETE FROM dtn_bundles WHERE expires_at <= ?').run(now);
     const e = this.db.prepare('DELETE FROM blind_envelopes WHERE expires_at <= ?').run(now);
     const s = this.db.prepare('DELETE FROM seen_packets WHERE expires_at <= ?').run(now);
+    const a = this.db.prepare('DELETE FROM delivery_acks WHERE acked_at <= ?').run(now - 30 * 24 * 60 * 60 * 1000);
     return {
       expiredBundles: Number(b.changes || 0),
       expiredEnvelopes: Number(e.changes || 0),
       expiredSeen: Number(s.changes || 0),
+      expiredAcks: Number(a.changes || 0),
     };
   }
 
@@ -583,15 +612,10 @@ export class PersistentRelayDb {
     return Number(row?.cnt || 0);
   }
 
-  getChannelSubscribers(channelId: string, limit = 500): { count: number; subscribers: string[] } {
-    if (!CHANNEL_ID_RE.test(channelId)) return { count: 0, subscribers: [] };
-    const count = this.getChannelSubscriberCount(channelId);
-    const rows = this.db
-      .prepare(
-        'SELECT pubkey FROM channel_subscribers WHERE channel_id = ? AND active = 1 ORDER BY updated_at DESC LIMIT ?'
-      )
-      .all(channelId, Math.min(2000, Math.max(1, limit))) as Array<{ pubkey: string }>;
-    return { count, subscribers: rows.map((r) => r.pubkey) };
+  /** Privacy-safe: returns only the deduplicated subscriber count — never exposes member pubkeys. */
+  getChannelSubscribers(channelId: string): { count: number } {
+    if (!CHANNEL_ID_RE.test(channelId)) return { count: 0 };
+    return { count: this.getChannelSubscriberCount(channelId) };
   }
 
   // -------------------------------------------------------------------------
@@ -644,35 +668,144 @@ export class PersistentRelayDb {
   }
 
   createPersonalRelay(params: { name: string; region?: string; nodeId?: string }): {
-    nodeId: string;
-    name: string;
-    region: string;
-    createdAt: number;
-    builtIn: boolean;
-    storedCount: number;
-  } {
+    ok: true;
+    relay: {
+      nodeId: string;
+      name: string;
+      region: string;
+      createdAt: number;
+      builtIn: boolean;
+      storedCount: number;
+    };
+    ownerToken: string;
+  } | { ok: false; error: string } {
+    const customCountRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM personal_relays WHERE built_in = 0')
+      .get() as { cnt: number };
+    if (Number(customCountRow?.cnt || 0) >= 200) {
+      return { ok: false, error: 'سقف مجاز رله‌های شخصی (۲۰۰ عدد) پر شده است.' };
+    }
     const cleanName = String(params.name || '').trim().slice(0, 64) || 'رله شخصی';
     const allowedRegions = new Set(['me', 'eu', 'asia', 'us', 'global']);
     const region = allowedRegions.has(String(params.region || 'me')) ? String(params.region) : 'me';
-    const requested = String(params.nodeId || '').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 40);
-    const rand = bytesToHex(sha256(utf8ToBytes(`${Date.now()}-${Math.random()}-${cleanName}`))).slice(0, 10);
-    const nodeId = requested && requested.length >= 4 ? `p-${requested}-${rand.slice(0, 4)}` : `p-${rand}`;
+    const requested = String(params.nodeId || '').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 32);
+    const rand = crypto.randomBytes(6).toString('hex');
+    const nodeId = requested && requested.length >= 4 ? `p-${requested}-${rand.slice(0, 6)}` : `p-${rand}`;
+    const ownerToken = crypto.randomBytes(24).toString('base64url');
+    const ownerTokenHash = crypto.createHash('sha256').update(ownerToken).digest('hex');
     const createdAt = Date.now();
     this.db
-      .prepare('INSERT INTO personal_relays (node_id, name, region, created_at, built_in) VALUES (?, ?, ?, ?, 0)')
-      .run(nodeId, cleanName, region, createdAt);
-    return { nodeId, name: cleanName, region, createdAt, builtIn: false, storedCount: 0 };
+      .prepare(
+        'INSERT INTO personal_relays (node_id, name, region, created_at, built_in, owner_token_hash) VALUES (?, ?, ?, ?, 0, ?)'
+      )
+      .run(nodeId, cleanName, region, createdAt, ownerTokenHash);
+    return {
+      ok: true,
+      relay: { nodeId, name: cleanName, region, createdAt, builtIn: false, storedCount: 0 },
+      ownerToken,
+    };
   }
 
-  deletePersonalRelay(nodeId: string): boolean {
-    if (!/^[a-z0-9-]{3,48}$/.test(nodeId)) return false;
+  deletePersonalRelay(nodeId: string, providedToken?: string, allowAdminOverride = false):
+    | { ok: true }
+    | { ok: false; code: 'NOT_FOUND' | 'BUILT_IN' | 'UNAUTHORIZED' } {
+    if (!/^[a-z0-9-]{3,48}$/.test(nodeId)) return { ok: false, code: 'NOT_FOUND' };
     const row = this.db
-      .prepare('SELECT built_in AS builtIn FROM personal_relays WHERE node_id = ?')
-      .get(nodeId) as { builtIn: number } | undefined;
-    if (!row || row.builtIn) return false;
+      .prepare('SELECT built_in AS builtIn, owner_token_hash AS ownerTokenHash FROM personal_relays WHERE node_id = ?')
+      .get(nodeId) as { builtIn: number; ownerTokenHash: string | null } | undefined;
+    if (!row) return { ok: false, code: 'NOT_FOUND' };
+    if (row.builtIn) return { ok: false, code: 'BUILT_IN' };
+
+    if (!allowAdminOverride) {
+      if (!row.ownerTokenHash || !providedToken) {
+        return { ok: false, code: 'UNAUTHORIZED' };
+      }
+      const presentedHash = crypto.createHash('sha256').update(providedToken).digest('hex');
+      const a = Buffer.from(row.ownerTokenHash, 'hex');
+      const b = Buffer.from(presentedHash, 'hex');
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        return { ok: false, code: 'UNAUTHORIZED' };
+      }
+    }
+
     this.db.prepare('DELETE FROM personal_relays WHERE node_id = ?').run(nodeId);
-    this.db.prepare("DELETE FROM blind_envelopes WHERE topic LIKE ?").run(`pr:${nodeId}:%`);
-    return true;
+    this.db.prepare('DELETE FROM blind_envelopes WHERE topic LIKE ?').run(`pr:${nodeId}:%`);
+    return { ok: true };
+  }
+
+  // -------------------------------------------------------------------------
+  // Persistent End-to-End Delivery Receipts (Store-and-Forward ACK cache)
+  // -------------------------------------------------------------------------
+  recordDeliveryAck(receipt: MeshDeliveryReceipt): { ok: true } | { ok: false; reason: string } {
+    if (!receipt || typeof receipt !== 'object') {
+      return { ok: false, reason: 'BAD_ACK_FORMAT' };
+    }
+    if (!/^[a-f0-9]{6,64}$/i.test(String(receipt.packetId || ''))) {
+      return { ok: false, reason: 'INVALID_PACKET_ID' };
+    }
+    if (
+      !/^[a-f0-9]{6,32}$/i.test(String(receipt.originNodeId || '')) ||
+      !/^[a-f0-9]{6,32}$/i.test(String(receipt.recipientNodeId || ''))
+    ) {
+      return { ok: false, reason: 'INVALID_NODE_ID' };
+    }
+    const allowedMedia = new Set<MeshMedium>([
+      'wifi-direct', 'lan', 'webrtc-btp', 'ble-gatt', 'ws-relay', 'nostr', 'mqtt', 'broadcast',
+    ]);
+    if (!allowedMedia.has(receipt.medium)) {
+      return { ok: false, reason: 'INVALID_MEDIUM' };
+    }
+    const verified = verifyDeliveryReceipt(receipt);
+    if (!verified.ok) {
+      this.incrementMetric('bundles_rejected');
+      return verified;
+    }
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO delivery_acks
+          (packet_id, sender_id, recipient_id, recipient_pubkey, hop_count, medium, acked_at, sig)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        receipt.packetId.toLowerCase(),
+        receipt.originNodeId.toLowerCase(),
+        receipt.recipientNodeId.toLowerCase(),
+        receipt.recipientPubKey,
+        Math.max(1, Math.min(12, Math.floor(receipt.hopsTaken || 1))),
+        receipt.medium,
+        Number.isFinite(receipt.ackedAt) ? Math.floor(receipt.ackedAt) : Date.now(),
+        receipt.signature
+      );
+    return { ok: true };
+  }
+
+  getDeliveryAck(packetId: string): MeshDeliveryReceipt | null {
+    if (!/^[a-f0-9]{6,64}$/i.test(packetId)) return null;
+    const row = this.db
+      .prepare(
+        `SELECT packet_id AS packetId, sender_id AS originNodeId, recipient_id AS recipientNodeId,
+                recipient_pubkey AS recipientPubKey, hop_count AS hopsTaken, medium,
+                acked_at AS ackedAt, sig AS signature
+         FROM delivery_acks WHERE packet_id = ?`
+      )
+      .get(packetId.toLowerCase()) as
+      | {
+          packetId: string;
+          originNodeId: string;
+          recipientNodeId: string;
+          recipientPubKey: string;
+          hopsTaken: number;
+          medium: MeshMedium;
+          ackedAt: number;
+          signature: string;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      v: 1,
+      type: 'ack',
+      ...row,
+    };
   }
 
   close() {

@@ -14,6 +14,7 @@
  *   [15]    relayNode     (last byte of most recent relaying node ID)
  */
 import { ed25519 } from '@noble/curves/ed25519.js';
+import { sha256 } from '@noble/hashes/sha2.js';
 import {
   base64UrlToBytes,
   bytesToBase64Url,
@@ -88,6 +89,22 @@ export function nodeIdToUint32(idHex: string): number {
 
 export function uint32ToNodeId(addr: number): string {
   return (addr >>> 0).toString(16).padStart(8, '0');
+}
+
+/**
+ * Deterministic 8-hex node ID derived from SHA-256(Ed25519 public key).
+ * Guarantees TS and Android Kotlin derive identical node addresses and never
+ * collapse to 0x00000000 or 0xffffffff (broadcast).
+ */
+export function deriveNodeIdHex(ed25519PublicBase64Url: string): string {
+  const pubBytes = base64UrlToBytes(ed25519PublicBase64Url);
+  const digest = sha256(pubBytes);
+  let addr = new DataView(digest.buffer, digest.byteOffset, 4).getUint32(0, false);
+  if (addr === 0 || addr === MESH_BROADCAST_ADDR) {
+    addr = new DataView(digest.buffer, digest.byteOffset + 4, 4).getUint32(0, false) || 1;
+    if (addr === MESH_BROADCAST_ADDR) addr = MESH_BROADCAST_ADDR - 1;
+  }
+  return uint32ToNodeId(addr);
 }
 
 /** 1-byte XOR channel hash matching Meshtastic channelHash convention. */
@@ -560,3 +577,104 @@ export function evaluateRoutedHop(params: {
   }
   return { action: 'forward', nextFrame, hopsTaken };
 }
+
+// ---------------------------------------------------------------------------
+// Signed End-to-End Delivery Receipt (ACK: C -> B -> A)
+// Proves the intended recipient verified and accepted the packet offline.
+// ---------------------------------------------------------------------------
+export interface MeshDeliveryReceipt {
+  v: 1;
+  type: 'ack';
+  packetId: string;
+  originNodeId: string; // original sender A
+  recipientNodeId: string; // final receiver C
+  recipientPubKey: string; // Ed25519 public key of C
+  hopsTaken: number;
+  medium: MeshMedium;
+  ackedAt: number;
+  signature: string; // Ed25519 signature by C over receipt core
+}
+
+function receiptCoreBytes(r: Omit<MeshDeliveryReceipt, 'signature'>): Uint8Array {
+  return utf8ToBytes(
+    JSON.stringify([
+      'iran-mesh-ack-v1',
+      r.v,
+      r.packetId,
+      r.originNodeId,
+      r.recipientNodeId,
+      r.recipientPubKey,
+      r.hopsTaken,
+      r.medium,
+      r.ackedAt,
+    ])
+  );
+}
+
+export function createDeliveryReceipt(params: {
+  frame: RoutedMeshFrame;
+  recipientNodeId: string;
+  recipientEd25519Public: string;
+  recipientEd25519Private: string;
+  hopsTaken: number;
+  medium: MeshMedium;
+  now?: number;
+}): MeshDeliveryReceipt {
+  const core: Omit<MeshDeliveryReceipt, 'signature'> = {
+    v: 1,
+    type: 'ack',
+    packetId: params.frame.packetId,
+    originNodeId: params.frame.sourceNodeId.slice(0, 8),
+    recipientNodeId: params.recipientNodeId.slice(0, 8),
+    recipientPubKey: params.recipientEd25519Public,
+    hopsTaken: Math.max(1, params.hopsTaken),
+    medium: params.medium,
+    ackedAt: params.now ?? Date.now(),
+  };
+  const sig = ed25519.sign(receiptCoreBytes(core), base64UrlToBytes(params.recipientEd25519Private));
+  return { ...core, signature: bytesToBase64Url(sig) };
+}
+
+export function verifyDeliveryReceipt(
+  receipt: MeshDeliveryReceipt,
+  expectedOriginNodeId?: string,
+  expectedRecipientNodeId?: string
+): { ok: true } | { ok: false; reason: string } {
+  if (!receipt || receipt.v !== 1 || receipt.type !== 'ack') {
+    return { ok: false, reason: 'BAD_ACK_FORMAT' };
+  }
+  if (expectedOriginNodeId && receipt.originNodeId !== expectedOriginNodeId.slice(0, 8)) {
+    return { ok: false, reason: 'ORIGIN_MISMATCH' };
+  }
+  const derivedRecipient = (() => {
+    try { return deriveNodeIdHex(receipt.recipientPubKey); } catch { return ''; }
+  })();
+  if (!derivedRecipient || derivedRecipient !== receipt.recipientNodeId.slice(0, 8)) {
+    return { ok: false, reason: 'RECIPIENT_ID_MISMATCH' };
+  }
+  if (expectedRecipientNodeId && receipt.recipientNodeId !== expectedRecipientNodeId.slice(0, 8)) {
+    return { ok: false, reason: 'RECIPIENT_MISMATCH' };
+  }
+  try {
+    const valid = ed25519.verify(
+      base64UrlToBytes(receipt.signature),
+      receiptCoreBytes({
+        v: receipt.v,
+        type: receipt.type,
+        packetId: receipt.packetId,
+        originNodeId: receipt.originNodeId,
+        recipientNodeId: receipt.recipientNodeId,
+        recipientPubKey: receipt.recipientPubKey,
+        hopsTaken: receipt.hopsTaken,
+        medium: receipt.medium,
+        ackedAt: receipt.ackedAt,
+      }),
+      base64UrlToBytes(receipt.recipientPubKey)
+    );
+    if (!valid) return { ok: false, reason: 'INVALID_ACK_SIGNATURE' };
+  } catch {
+    return { ok: false, reason: 'INVALID_ACK_SIGNATURE' };
+  }
+  return { ok: true };
+}
+

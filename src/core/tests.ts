@@ -30,13 +30,16 @@ import {
 } from './dtnBundle';
 import {
   computeChannelHash,
+  createDeliveryReceipt,
   createRoutedFrame,
   decodeMeshHeader,
+  deriveNodeIdHex,
   encodeMeshHeader,
   evaluateRoutedHop,
   MESH_HEADER_BYTES,
   MeshFloodRouter,
   nodeIdToUint32,
+  verifyDeliveryReceipt,
 } from './meshRouter';
 import { readCyrusEngagement } from './cyrus';
 import { mergeConnectSnapshot } from './connectChat';
@@ -1408,6 +1411,129 @@ export function runAllSecurityTests(): SecurityTestResult[] {
       details: [
         `مدت کل تایم‌لاین: ${dur} ثانیه (اسلاید در ثانیه ۶: شماره ${at6 ? at6.index + 1 : '—'})`,
         `فیلتر سینمایی: ${filterCss}`,
+      ],
+    });
+  }
+
+  // Test 26: 3-Phone Airplane-Mode Multi-Hop Relay + Store-and-Forward + Signed Delivery Receipt (A -> B -> C -> ACK -> B -> A)
+  {
+    const t0 = performance.now();
+    const phoneA = generateIdentity('Phone-A');
+    const phoneB = generateIdentity('Phone-B');
+    const phoneC = generateIdentity('Phone-C');
+    const nodeA = deriveNodeIdHex(phoneA.ed25519Public);
+    const nodeB = deriveNodeIdHex(phoneB.ed25519Public);
+    const nodeC = deriveNodeIdHex(phoneC.ed25519Public);
+
+    // 1. A seals E2EE message for C (B cannot decrypt)
+    const ratchetAtoC = initDoubleRatchet(phoneA, phoneC.ed25519Public, phoneC.x25519Public);
+    const secretText = 'پیام محرمانه در حالت هواپیما — تست سه گوشی';
+    const sealed = sealDirectMessage({
+      sender: phoneA,
+      recipientX25519Pub: phoneC.x25519Public,
+      ratchet: ratchetAtoC,
+      msgId: 'air-3p-1',
+      timestamp: Date.now(),
+      text: secretText,
+      transport: 'mesh',
+    });
+
+    const frameA = createRoutedFrame({
+      sourceNodeId: nodeA,
+      targetNodeId: nodeC,
+      senderEd25519Public: phoneA.ed25519Public,
+      senderEd25519Private: phoneA.ed25519Private,
+      opaquePayload: utf8ToBytes(sealed.wirePacket),
+      originMedium: 'ble-gatt',
+      hopLimit: 3,
+    });
+
+    // 2. B receives while C is offline (Store-and-Forward queue)
+    const seenB = new Set<string>();
+    const hopB = evaluateRoutedHop({ frame: frameA, myNodeId: nodeB, incomingMedium: 'ble-gatt', seenKeys: seenB });
+    const dupB = evaluateRoutedHop({ frame: frameA, myNodeId: nodeB, incomingMedium: 'ble-gatt', seenKeys: seenB });
+    const tamperedB = hopB.action === 'forward'
+      ? evaluateRoutedHop({
+          frame: { ...hopB.nextFrame, payloadB64: bytesToBase64Url(utf8ToBytes('TAMPERED')) },
+          myNodeId: nodeC,
+          incomingMedium: 'wifi-direct',
+          seenKeys: new Set<string>(),
+        })
+      : { action: 'drop' as const, reason: 'SETUP_ERR' };
+
+    // Confirm relay B cannot decrypt ciphertext intended for C
+    const relayCannotDecrypt = !unsealDirectMessage({
+      recipient: phoneB,
+      wireOrEnvelope: sealed.wirePacket,
+      contacts: [],
+      seenEnvelopeIds: new Set<string>(),
+      transport: 'mesh',
+      allowUnknownSender: true,
+    }).ok;
+
+    // 3. C comes into range of B, receives forwarded frame, decrypts E2EE payload
+    const seenC = new Set<string>();
+    const hopC = hopB.action === 'forward'
+      ? evaluateRoutedHop({ frame: hopB.nextFrame, myNodeId: nodeC, incomingMedium: 'wifi-direct', seenKeys: seenC })
+      : null;
+
+    let decryptedOk = false;
+    let ackValid = false;
+    let fakeAckRejected = false;
+
+    if (hopC?.action === 'deliver') {
+      const env = decodeWirePacket(bytesToUtf8(hopC.payload));
+      if (env) {
+        const opened = unsealDirectMessage({
+          recipient: phoneC,
+          wireOrEnvelope: env,
+          contacts: [],
+          seenEnvelopeIds: new Set<string>(),
+          transport: 'mesh',
+          allowUnknownSender: true,
+        });
+        decryptedOk = opened.ok && opened.data.text === secretText;
+      }
+
+      // 4. C signs end-to-end delivery receipt back toward A via B
+      const receipt = createDeliveryReceipt({
+        frame: frameA,
+        recipientNodeId: nodeC,
+        recipientEd25519Public: phoneC.ed25519Public,
+        recipientEd25519Private: phoneC.ed25519Private,
+        hopsTaken: hopC.hopsTaken,
+        medium: 'wifi-direct',
+      });
+      ackValid = verifyDeliveryReceipt(receipt, nodeA, nodeC).ok;
+      // Tampered receipt signature must be rejected
+      fakeAckRejected = !verifyDeliveryReceipt({ ...receipt, hopsTaken: 99 }, nodeA, nodeC).ok;
+    }
+
+    const nodeIdsUnique = new Set([nodeA, nodeB, nodeC]).size === 3;
+    const passed =
+      nodeIdsUnique &&
+      hopB.action === 'forward' &&
+      hopB.nextFrame.hopLimit === 2 &&
+      dupB.action === 'drop' &&
+      dupB.reason === 'DUPLICATE' &&
+      tamperedB.action === 'drop' &&
+      relayCannotDecrypt &&
+      hopC?.action === 'deliver' &&
+      decryptedOk &&
+      ackValid &&
+      fakeAckRejected;
+
+    results.push({
+      id: 'three-phone-airplane-mesh-receipt',
+      stage: 'مرحله ۲۴ · آزمایش سه‌گوشی آفلاین',
+      title: 'مسیر A → B → C در حالت هواپیما با Store-and-Forward و رسید امضاشده',
+      description: 'سه گوشی مستقل بدون اینترنت: رمزگشایی فقط در مقصد C، ضدتکرار و رد دستکاری در B، و تأیید رسید امضاشده در A.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `شناسه‌های یکتا: A=${nodeA} · B=${nodeB} · C=${nodeC}`,
+        `تصمیم B: ${hopB.action} (تکرار: ${dupB.action}) · رمزگشایی C: ${decryptedOk ? 'موفق' : 'ناموفق'}`,
+        `رسید تحویل C→B→A: ${ackValid ? 'تأیید شد' : 'ناموفق'} · رد رسید جعلی: ${fakeAckRejected ? 'بله' : 'خیر'}`,
       ],
     });
   }

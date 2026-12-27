@@ -129,25 +129,49 @@ class MeshForegroundService : Service() {
     }
 
     private fun handleIncomingMeshPayload(medium: String, from: String, bytes: ByteArray) {
-        val parsed = router?.parseAndShouldForward(bytes)
+        val parsed = router?.parseIncoming(bytes)
         if (parsed != null) {
-            val (packet, shouldForward) = parsed
-            MeshNativePlugin.emitPacketEvent(medium, from, packet.payload)
+            val (packet, isForMe, shouldForward) = parsed
 
-            val isUrgent = packet.priority >= IranMeshRouter.PRIORITY_LONG_RANGE
-            val eventId = "$medium:${packet.senderIdHex}:${packet.packetIdHex}"
-            val title = if (isUrgent) "اعلان دوربرد اضطراری ایران" else "پیام آفلاین جدید در ایران"
-            val body = "بستهٔ رمزنگاری‌شده از مسیر ${if (medium == "wifi-direct") "Wi-Fi Direct" else "BLE"} دریافت شد."
-            db.recordMissedAlert(eventId, "", title, body, medium, if (isUrgent) "high" else "normal")
-            IranAlertNotifier.showIncomingAlert(
-                context = this,
-                title = title,
-                body = body,
-                chatId = null,
-                route = medium,
-                priority = if (isUrgent) "high" else "normal",
-                eventId = eventId
-            )
+            // Check if this payload is a delivery receipt ACK destined for us
+            val textPreview = runCatching { String(packet.payload, Charsets.UTF_8) }.getOrNull()
+            if (isForMe && textPreview != null && textPreview.startsWith("{\"v\":1,\"type\":\"ack\"")) {
+                val pktMatch = Regex("\"packetId\":\"([a-fA-F0-9]+)\"").find(textPreview)?.groupValues?.getOrNull(1)
+                val originMatch = Regex("\"originNodeId\":\"([a-fA-F0-9]+)\"").find(textPreview)?.groupValues?.getOrNull(1)
+                val rcptMatch = Regex("\"recipientNodeId\":\"([a-fA-F0-9]+)\"").find(textPreview)?.groupValues?.getOrNull(1)
+                if (pktMatch != null && originMatch != null && rcptMatch != null) {
+                    db.recordDeliveryReceipt(pktMatch, originMatch, rcptMatch, medium)
+                    MeshNativePlugin.emitPacketEvent(medium, from, packet.payload)
+                    return
+                }
+            }
+
+            if (isForMe) {
+                MeshNativePlugin.emitPacketEvent(medium, from, packet.payload)
+                val isUrgent = packet.priority >= IranMeshRouter.PRIORITY_LONG_RANGE
+                val eventId = "$medium:${packet.senderIdHex}:${packet.packetIdHex}"
+                val title = if (isUrgent) "اعلان دوربرد اضطراری ایران" else "پیام آفلاین جدید در ایران"
+                val body = "بستهٔ رمزنگاری‌شده از مسیر ${if (medium == "wifi-direct") "Wi-Fi Direct" else "BLE"} دریافت شد."
+                db.recordMissedAlert(eventId, "", title, body, medium, if (isUrgent) "high" else "normal")
+                IranAlertNotifier.showIncomingAlert(
+                    context = this,
+                    title = title,
+                    body = body,
+                    chatId = null,
+                    route = medium,
+                    priority = if (isUrgent) "high" else "normal",
+                    eventId = eventId
+                )
+
+                // Send delivery receipt ACK back across the mesh when requested
+                if (packet.wantAck && !packet.senderIdHex.equals(router?.normalizedNodeIdHex, ignoreCase = true)) {
+                    val ackFrame = router?.buildAckReceiptFrame(packet, medium)
+                    if (ackFrame != null) {
+                        groupOwnerIp?.let { ip -> wifiDirectEngine?.sendEncryptedMessage(ip, ackFrame) {} }
+                        bleEngine?.broadcastEncrypted(ackFrame, (packet.packetIdHex + "ack").hashCode())
+                    }
+                }
+            }
 
             // Re-broadcast multi-hop frame if hopLimit > 0
             if (shouldForward) {
@@ -172,18 +196,24 @@ class MeshForegroundService : Service() {
         if (!hasWifi && !hasBle) return
 
         for (row in rows) {
-            val raw = runCatching { android.util.Base64.decode(row.wireCipher, android.util.Base64.NO_WRAP) }.getOrNull() ?: continue
+            val raw = runCatching { android.util.Base64.decode(row.wireCipher, android.util.Base64.NO_WRAP) }.getOrNull()
+            if (raw == null) {
+                db.markOutboxRetry(row.id, "invalid_base64")
+                continue
+            }
             val chosen = router?.chooseMedium(raw.size, hasWifi, hasBle) ?: IranMeshRouter.ChosenMedium.DTN_OUTBOX
             when (chosen) {
                 IranMeshRouter.ChosenMedium.WIFI_DIRECT -> {
                     val ip = groupOwnerIp ?: continue
                     wifiDirectEngine?.sendEncryptedMessage(ip, raw) { ok ->
                         if (ok) db.markOutboxDelivered(row.id)
+                        else db.markOutboxRetry(row.id, "wifi_direct_send_failed")
                     }
                 }
                 IranMeshRouter.ChosenMedium.BLE_GATT -> {
                     val sent = bleEngine?.broadcastEncrypted(raw, row.id.hashCode()) ?: false
                     if (sent) db.markOutboxDelivered(row.id)
+                    else db.markOutboxRetry(row.id, "ble_send_failed")
                 }
                 IranMeshRouter.ChosenMedium.DTN_OUTBOX -> { /* keep queued */ }
             }

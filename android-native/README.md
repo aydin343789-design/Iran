@@ -1,15 +1,35 @@
-# ماژول‌های بومی اندروید پیام‌رسان ایران (BLE + Wi-Fi Direct + Keystore + SQLite)
+# ماژول بومی اندروید پیام‌رسان ایران (`ir.iran.mesh`)
 
-این پوشه کدهای آماده و واقعی **Kotlin** و **AndroidManifest.xml** را برای بسته‌بندی نسخهٔ APK اندروید (Capacitor / Gradle) در بر دارد:
+این پوشه پیاده‌سازی بومی **Kotlin + Capacitor** برای شبکهٔ مش آفلاین چندمسیره (BLE GATT + Wi-Fi Direct)، صف ماندگار SQLite نسخهٔ ۳ (WAL)، مسیریابی چندمرحله‌ای با رسید تحویل (ACK)، و اعلان‌های دوربرد را در اختیار می‌گذارد.
 
-- `BleMeshEngine.kt`: تبلیغ خودکار (Advertising)، اسکن خودکار پس‌زمینه، **GATT Server + GATT Client هم‌زمان**، اتصال چندگانه، پخش جمعی (`broadcastEncrypted`)، اتصال مجدد خودکار، قاب‌بندی ۱۸۰ بایتی MTU و پاکسازی خودکار بافرهای ناقص.
-- `WifiDirectMeshEngine.kt`: اتصال بومی `WifiP2pManager` (Wi-Fi Direct)، تشکیل گروه بدون مودم و اینترنت، انتقال فایل حجیم با تکه‌های ۶۴ کیلوبایتی، بررسی SHA-256 و ادامه از آخرین بایت تأییدشده.
-- `IranMeshRouter.kt`: مسیریاب چندمرحله‌ای (`hopLimit` تا ۷)، انتخاب خودکار مسیر (`Wi-Fi Direct` برای فایل حجیم، `BLE GATT` برای پیام سبک، `DTN SQLite` در حالت آفلاین) و اولویت‌بندی اعلان‌های دوربرد اضطراری.
-- `IranAlertNotifier.kt`: سیستم اعلان بومی اندروید با ۳ کانال مجزا (پیام مستقیم، دریافت آفلاین شبکه مش، اعلان اضطراری دوربرد با بیدارکردن کوتاه صفحه `WakeLock` و الگوی لرزش اختصاصی).
-- `KeystoreCryptoVault.kt`: حفاظت سخت‌افزاری از کلیدهای خصوصی Ed25519 / X25519 با `AndroidKeyStore` (AES-256-GCM).
-- `MeshDatabase.kt`: پایگاه داده SQLite نسخه ۲ برای بسته‌های DTN، صف ارسال تحویل‌نشده، وضعیت تکه‌های فایل، حافظه ضدتکرار و جدول اعلان‌های ازدست‌رفتهٔ آفلاین (`missed_alerts`).
-- `MeshForegroundService.kt`: سرویس پس‌زمینه پایدار (`connectedDevice|dataSync`) با مدیریت Doze، بازیابی پس از روشن‌شدن گوشی، ارسال خودکار صف معوق هنگام اتصال همتا و نمایش اعلان‌های آفلاین.
-- `MeshNativePlugin.kt`: پل ارتباطی با `src/core/native.ts` شامل اعلان بومی، تخلیهٔ صف، وضعیت آفلاین و مهروموم کلید.
+## اجزای اصلی
+- `IranMeshCapacitorPlugin.kt`: پل واقعی Capacitor (`@CapacitorPlugin(name = "IranMesh")`) متصل به `src/core/native.ts`.
+- `MainActivity.kt`: ثبت افزونه پیش از بارگذاری WebView.
+- `IranMeshRouter.kt`: سربرگ ۱۶ بایتی دقیقاً هم‌قالب با `src/core/meshRouter.ts`، شناسهٔ یکتای ۸ کاراکتری SHA-256 از کلید عمومی Ed25519، کاهش `hopLimit` و ارسال رسید تحویل (ACK).
+- `MeshDatabase.kt`: پایگاه داده SQLite نسخهٔ ۳ با حالت WAL شامل `dtn_bundles`، `outbox_queue` با backoff نمایی، `delivery_receipts`، `transfer_checkpoints`، `seen_packets` و `missed_alerts`.
+- `MeshForegroundService.kt`: سرویس پس‌زمینه هماهنگ‌کنندهٔ BLE GATT و Wi-Fi Direct، دریافت/ارسال ACK و تخلیهٔ صف Store-and-Forward.
+- `BleMeshEngine.kt` / `WifiDirectMeshEngine.kt` / `KeystoreCryptoVault.kt` / `IranAlertNotifier.kt`: موتورهای سخت‌افزاری، مخزن کلید سخت‌افزاری و اعلان بومی.
 
-## یادداشت صادقانه دربارهٔ آزمایش‌های سخت‌افزاری
-تست‌های رمزنگاری، مسیریابی چندمرحله‌ای (`A → B → C`)، بازیابی پس از ری‌استارت (SQLite سرور و Snapshot محلی)، ادامهٔ انتقال قطع‌شده و حذف بسته‌های تکراری در همین محیط اجرا و پاس شده‌اند؛ اما **آزمایش‌های فیزیکی رادیویی** (BLE و Wi-Fi Direct بین ۳ گوشی واقعی در حالت هواپیما) باید پس از کامپایل APK روی دستگاه‌های اندرویدی واقعی انجام شود.
+## ساخت APK روی سیستم دارای Android SDK / Gradle
+> توجه: محیط ابری وب فاقد `Android SDK` و `Gradle` است؛ کامپایل نهایی APK باید روی رایانهٔ محلی یا CI دارای Android Studio انجام شود:
+
+```bash
+npm run build
+npm install @capacitor/core @capacitor/cli @capacitor/android
+npx cap add android
+# کپی android-native/src/main/java/ir/iran/mesh/* به android/app/src/main/java/ir/iran/mesh/
+# ادغام مجوزهای android-native/AndroidManifest.xml در android/app/src/main/AndroidManifest.xml
+npx cap sync android
+cd android && ./gradlew assembleDebug
+```
+
+## پروتکل آزمایش میدانی ۳ گوشی واقعی در حالت هواپیما
+1. روی ۳ گوشی اندرویدی (الف، ب، ج) APK را نصب کنید و **حالت هواپیما (Airplane Mode)** را روشن کنید.
+2. فقط **Bluetooth** و **Wi-Fi** (بدون اتصال به هیچ مودم/اینترنت) را فعال کنید و مجوزهای «دستگاه‌های نزدیک» و «اعلان» را بدهید.
+3. گوشی‌های **الف** و **ج** را خارج از برد مستقیم بلوتوث یکدیگر بگذارید و گوشی **ب** را بین آن دو قرار دهید.
+4. از گوشی **الف** یک پیام رمزنگاری‌شده برای **ج** بفرستید؛ گوشی **ب** آن را در `outbox_queue` ذخیره و بدون دسترسی به متن، به **ج** منتقل می‌کند.
+5. پس از دریافت در **ج**، رسید تحویل امضاشده (`ACK`) از مسیر **ج → ب → الف** برمی‌گردد و ردیف مربوطه در صف `outbox_queue` به وضعیت `delivered` تغییر می‌کند.
+6. برای آزمایش نرم‌افزاری همان چرخه بدون سخت‌افزار اجرا کنید:
+```bash
+npx tsx scripts/test-three-phone-mesh.ts
+```

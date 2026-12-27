@@ -3299,8 +3299,7 @@ export function App() {
           ...prev,
           chats: prev.chats.map((c) => {
             if (c.id !== activeChatId) return c;
-            const merged = new Set([...(c.subscriberKeys || []), ...data.subscribers]);
-            return { ...c, subscriberKeys: [...merged], estimatedSubscribers: Math.max(data.count, merged.size) };
+            return { ...c, estimatedSubscribers: Math.max(data.count, c.subscriberKeys?.length || 0) };
           }),
         };
       });

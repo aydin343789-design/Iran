@@ -76,6 +76,8 @@ export const TransportRelayModal: React.FC<TransportRelayModalProps> = ({
   const [isPublic, setIsPublic] = useState(false);
   const [showScript, setShowScript] = useState(false);
   const [creatingPersonal, setCreatingPersonal] = useState(false);
+  // Session-only in-memory owner tokens (never persisted in localStorage)
+  const [relayTokens, setRelayTokens] = useState<Record<string, string>>({});
 
   const createRealPersonalRelay = async () => {
     if (creatingPersonal) return;
@@ -88,10 +90,17 @@ export const TransportRelayModal: React.FC<TransportRelayModalProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: relayName, region: region === 'auto' ? 'me' : region }),
       });
-      const data = await res.json().catch(() => null) as { ok?: boolean; relay?: { name: string; endpoint: string } } | null;
+      const data = await res.json().catch(() => null) as {
+        ok?: boolean;
+        ownerToken?: string;
+        relay?: { nodeId: string; name: string; endpoint: string };
+      } | null;
       if (!res.ok || !data?.ok || !data.relay) {
         onNotify('ساخت رله شخصی روی سرور انجام نشد.');
         return;
+      }
+      if (data.ownerToken) {
+        setRelayTokens((prev) => ({ ...prev, [data.relay!.endpoint]: data.ownerToken! }));
       }
       onAddRelay({
         name: data.relay.name,
@@ -99,12 +108,22 @@ export const TransportRelayModal: React.FC<TransportRelayModalProps> = ({
         kind: 'personal-relay',
         isPublic: false,
       });
-      onNotify(`رله واقعی «${data.relay.name}» ساخته و فعال شد.`);
+      onNotify(`رله واقعی «${data.relay.name}» ساخته و با کلید مالکیت امن فعال شد.`);
     } catch {
       onNotify('اتصال به سرور برای ساخت رله شخصی برقرار نشد.');
     } finally {
       setCreatingPersonal(false);
     }
+  };
+
+  const handleRemoveRelayClick = async (r: BlindRelayNode) => {
+    if (r.kind === 'personal-relay' && r.url.startsWith('/api/v1/relay/node/')) {
+      const token = relayTokens[r.url];
+      if (token) {
+        await fetch(r.url, { method: 'DELETE', headers: { 'X-Relay-Token': token } }).catch(() => {});
+      }
+    }
+    onRemoveRelay(r.id);
   };
 
   if (!open) return null;
@@ -429,7 +448,7 @@ export const TransportRelayModal: React.FC<TransportRelayModalProps> = ({
                         {r.kind !== 'local-blind-pool' && (
                           <button
                             type="button"
-                            onClick={() => onRemoveRelay(r.id)}
+                            onClick={() => { void handleRemoveRelayClick(r); }}
                             className="p-1 rounded-lg hover:bg-[var(--tg-danger-soft)] cursor-pointer"
                             style={{ color: 'var(--tg-danger)' }}
                           >

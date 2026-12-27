@@ -233,8 +233,21 @@ async function startServer() {
 
   // -------------------------------------------------------------------------
   // Real Working Personal Blind Relays (SQLite WAL + live /ws/mesh fan-out)
-  // Stores zero plaintext — relays only opaque E2EE ciphertext envelopes.
+  // Zero plaintext stored — strict per-node mailbox isolation + owner token auth.
   // -------------------------------------------------------------------------
+  const relayCreateRate = new Map<string, { windowStart: number; count: number }>();
+  const allowRelayCreate = (ip: string): boolean => {
+    const now = Date.now();
+    const cur = relayCreateRate.get(ip);
+    if (!cur || now - cur.windowStart > 60_000) {
+      relayCreateRate.set(ip, { windowStart: now, count: 1 });
+      return true;
+    }
+    if (cur.count >= 10) return false;
+    cur.count += 1;
+    return true;
+  };
+
   app.get('/api/v1/relay/personal', (_req, res) => {
     const relays = relayDb.listPersonalRelays().map((r) => ({
       ...r,
@@ -245,6 +258,10 @@ async function startServer() {
   });
 
   app.post('/api/v1/relay/personal/create', (req, res) => {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown').split(',')[0].trim();
+    if (!allowRelayCreate(ip)) {
+      return res.status(429).json({ ok: false, error: 'درخواست‌های زیاد؛ یک دقیقه صبر کنید.' });
+    }
     const name = String(req.body?.name || '').trim();
     const region = String(req.body?.region || 'me').trim();
     const nodeId = typeof req.body?.nodeId === 'string' ? req.body.nodeId : undefined;
@@ -252,13 +269,18 @@ async function startServer() {
       return res.status(400).json({ ok: false, error: 'نام رله شخصی را وارد کنید.' });
     }
     const created = relayDb.createPersonalRelay({ name, region, nodeId });
+    if (!created.ok) {
+      return res.status(429).json({ ok: false, error: created.error });
+    }
     res.status(201).json({
       ok: true,
       relay: {
-        ...created,
-        endpoint: `/api/v1/relay/node/${created.nodeId}`,
-        healthUrl: `/api/v1/relay/node/${created.nodeId}/health`,
+        ...created.relay,
+        endpoint: `/api/v1/relay/node/${created.relay.nodeId}`,
+        healthUrl: `/api/v1/relay/node/${created.relay.nodeId}/health`,
       },
+      // Returned once at creation time — server stores only SHA-256 hash.
+      ownerToken: created.ownerToken,
     });
   });
 
@@ -288,17 +310,14 @@ async function startServer() {
     if (!/^[a-zA-Z0-9_:./-]+$/.test(mailboxTag)) {
       return res.status(400).json({ ok: false, error: 'invalid_mailbox_tag' });
     }
+    // Strict per-node mailbox isolation: never read envelopes belonging to other relay nodes.
     const scopedTopic = `pr:${nodeId}:${mailboxTag}`;
-    const envelopes = [
-      ...relayDb.getEnvelopesForTopic(scopedTopic),
-      ...relayDb.getEnvelopesForTopic(mailboxTag),
-    ];
-    const dedup = new Map<string, { id: string; topic: string; wire: string; ts: number }>();
-    for (const env of envelopes) {
-      const logicalId = env.id.startsWith(`${nodeId}:`) ? env.id.slice(nodeId.length + 1) : env.id;
-      if (!dedup.has(logicalId)) dedup.set(logicalId, { ...env, id: logicalId });
-    }
-    res.json({ ok: true, nodeId: node.nodeId, envelopes: [...dedup.values()] });
+    const envelopes = relayDb.getEnvelopesForTopic(scopedTopic).map((env) => ({
+      ...env,
+      id: env.id.startsWith(`${nodeId}:`) ? env.id.slice(nodeId.length + 1) : env.id,
+      topic: mailboxTag,
+    }));
+    res.json({ ok: true, nodeId: node.nodeId, envelopes });
   });
 
   app.post('/api/v1/relay/node/:nodeId', (req, res) => {
@@ -312,28 +331,66 @@ async function startServer() {
     const id = String(req.body?.id || '').slice(0, 64);
     const mailboxTag = String(req.body?.mailboxTag || req.body?.topic || '').slice(0, 128);
     const wire = String(req.body?.wire || '');
-    if (!id || !mailboxTag || !wire || !/^[a-zA-Z0-9_:./-]+$/.test(mailboxTag)) {
+    if (!id || !/^[a-zA-Z0-9_.:-]+$/.test(id) || !mailboxTag || !wire || !/^[a-zA-Z0-9_:./-]+$/.test(mailboxTag)) {
       return res.status(400).json({ ok: false, error: 'invalid_envelope' });
+    }
+    if (wire.length > 64 * 1024) {
+      return res.status(413).json({ ok: false, error: 'envelope_too_large' });
     }
     const scopedTopic = `pr:${nodeId}:${mailboxTag}`;
     const storedScoped = relayDb.putBlindEnvelope(scopedTopic, `${nodeId}:${id}`, wire);
-    const storedShared = relayDb.putBlindEnvelope(mailboxTag, id, wire);
-    if (storedShared.stored && !storedShared.duplicate) {
+    if (storedScoped.stored && !storedScoped.duplicate) {
       relayDb.incrementMetric('packets_forwarded');
       for (const peer of meshClients) {
-        if (peer.topics.has(mailboxTag) || peer.topics.has(scopedTopic)) {
-          safeSend(peer.socket, { op: 'envelope', topic: mailboxTag, id, wire, relayedBy: nodeId });
+        if (peer.topics.has(scopedTopic)) {
+          safeSend(peer.socket, { op: 'envelope', topic: scopedTopic, id, wire, relayedBy: nodeId });
         }
       }
     }
-    res.json({ ok: true, nodeId, stored: storedScoped.stored || storedShared.stored, duplicate: storedScoped.duplicate });
+    res.json({ ok: true, nodeId, stored: storedScoped.stored, duplicate: storedScoped.duplicate });
   });
 
   app.delete('/api/v1/relay/node/:nodeId', (req, res) => {
     const nodeId = String(req.params.nodeId || '');
-    const removed = relayDb.deletePersonalRelay(nodeId);
-    if (!removed) return res.status(400).json({ ok: false, error: 'cannot_delete_relay' });
+    const authHeader = String(req.headers.authorization || '');
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const ownerToken = String(req.headers['x-relay-token'] || bearer || '').trim();
+    const isAdmin = checkAdminAuth(req);
+    const result = relayDb.deletePersonalRelay(nodeId, ownerToken, isAdmin);
+    if (!result.ok) {
+      const status = result.code === 'NOT_FOUND' ? 404 : result.code === 'UNAUTHORIZED' ? 403 : 400;
+      return res.status(status).json({ ok: false, error: result.code });
+    }
     res.json({ ok: true, nodeId });
+  });
+
+  app.post('/api/v1/relay/ack', (req, res) => {
+    const body = req.body as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object') {
+      return res.status(400).json({ ok: false, error: 'invalid_ack' });
+    }
+    const result = relayDb.recordDeliveryAck({
+      v: 1,
+      type: 'ack',
+      packetId: String(body.packetId || ''),
+      originNodeId: String(body.originNodeId || ''),
+      recipientNodeId: String(body.recipientNodeId || ''),
+      recipientPubKey: String(body.recipientPubKey || ''),
+      hopsTaken: Number(body.hopsTaken || 1),
+      medium: String(body.medium || 'ble-gatt') as 'wifi-direct' | 'lan' | 'webrtc-btp' | 'ble-gatt' | 'ws-relay' | 'nostr' | 'mqtt' | 'broadcast',
+      ackedAt: Number(body.ackedAt || 0),
+      signature: String(body.signature || ''),
+    });
+    if (!result.ok) {
+      return res.status(400).json({ ok: false, error: result.reason });
+    }
+    res.json({ ok: true, packetId: String(body.packetId).toLowerCase() });
+  });
+
+  app.get('/api/v1/relay/ack/:packetId', (req, res) => {
+    const ack = relayDb.getDeliveryAck(String(req.params.packetId || ''));
+    if (!ack) return res.status(404).json({ ok: false, error: 'ack_not_found' });
+    res.json({ ok: true, ack });
   });
 
   // -------------------------------------------------------------------------
@@ -400,8 +457,9 @@ async function startServer() {
     if (!/^[A-Za-z0-9_-]{3,64}$/.test(channelId)) {
       return res.status(400).json({ ok: false, error: 'شناسه کانال نامعتبر است.' });
     }
-    const data = relayDb.getChannelSubscribers(channelId);
-    res.json({ ok: true, channelId, ...data });
+    // Privacy safeguard: expose only the aggregate count, never individual subscriber keys.
+    const { count } = relayDb.getChannelSubscribers(channelId);
+    res.json({ ok: true, channelId, count });
   });
 
   app.post('/api/v1/channels/:channelId/subscribers', (req, res) => {
@@ -419,12 +477,11 @@ async function startServer() {
     });
     if (!result.ok) return res.status(400).json(result);
     for (const peer of meshClients) {
+      // Broadcast only the aggregate count — never leak subscriber identity keys.
       safeSend(peer.socket, {
         op: 'channel_sub',
         channelId,
         count: result.count,
-        ed25519Public: String(body.ed25519Public || ''),
-        active: Boolean(body.active),
       });
     }
     return res.json(result);

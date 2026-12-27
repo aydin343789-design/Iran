@@ -97,10 +97,31 @@ interface PasargadNativeApi {
   addListener(eventName: NativeEventName, listener: (data: NativeEventData) => void): Promise<PluginListenerHandle>;
 }
 
-export const isNativeApp = () => false;
+type CapacitorGlobal = {
+  isNativePlatform?: () => boolean;
+  Plugins?: {
+    IranMesh?: PasargadNativeApi;
+    PasargadNative?: PasargadNativeApi;
+  };
+};
+
+function getCapacitor(): CapacitorGlobal | null {
+  if (typeof window === 'undefined') return null;
+  const cap = (window as unknown as { Capacitor?: CapacitorGlobal }).Capacitor;
+  return cap || null;
+}
+
+export const isNativeApp = (): boolean => {
+  const cap = getCapacitor();
+  if (!cap) return false;
+  if (typeof cap.isNativePlatform === 'function' && cap.isNativePlatform()) return true;
+  return Boolean(cap.Plugins?.IranMesh || cap.Plugins?.PasargadNative);
+};
 
 export function nativeBridge(): PasargadNativeApi | null {
-  return null;
+  const cap = getCapacitor();
+  if (!cap?.Plugins) return null;
+  return cap.Plugins.IranMesh || cap.Plugins.PasargadNative || null;
 }
 
 /** Honest capability summary for UI diagnostics (never fabricates native hardware). */

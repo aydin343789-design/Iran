@@ -194,8 +194,8 @@ export async function claimUsernameRemote(
   }
 }
 
-/** Client-side API helper: fetch real deduplicated subscriber count for a channel. */
-export async function fetchChannelSubscribers(channelId: string): Promise<{ count: number; subscribers: string[] } | null> {
+/** Client-side API helper: fetch real deduplicated subscriber count (privacy-preserving: count only). */
+export async function fetchChannelSubscribers(channelId: string): Promise<{ count: number } | null> {
   if (!CHANNEL_ID_RE.test(channelId)) return null;
   try {
     const res = await fetch(`/api/v1/channels/${encodeURIComponent(channelId)}/subscribers`, {
@@ -207,7 +207,6 @@ export async function fetchChannelSubscribers(channelId: string): Promise<{ coun
     if (!data?.ok) return null;
     return {
       count: Number(data.count || 0),
-      subscribers: Array.isArray(data.subscribers) ? data.subscribers : [],
     };
   } catch {
     return null;
