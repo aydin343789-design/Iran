@@ -186,14 +186,25 @@ export function connectChannelToChat(channel: ConnectChannel, existing?: Chat, l
   };
 }
 
-/** Merge server data; channels the user deleted locally stay deleted. */
+/** Merge server data; ONLY channels in the user's own subscribed list are included. */
 export function mergeConnectSnapshot(
   state: GerehAppState,
   incomingChannels: ConnectChannel[],
   postsByChannel: ConnectPostsByChannel,
+  subscribedIds?: Set<string>,
 ): GerehAppState {
   const removed = new Set(state.removedChatIds || []);
-  const channels = incomingChannels.filter((channel) => !removed.has(connectChatId(channel.id)));
+  const allowedIds = subscribedIds
+    ?? (Array.isArray(state.settings?.subscribedConnectChannels)
+      ? new Set(state.settings.subscribedConnectChannels)
+      : new Set(
+          state.chats
+            .map((chat) => chat.connectChannelId)
+            .filter((id): id is string => Boolean(id)),
+        ));
+  const channels = incomingChannels.filter(
+    (channel) => !removed.has(connectChatId(channel.id)) && allowedIds.has(channel.id),
+  );
   const channelById = new Map(channels.map((channel) => [channel.id, channel]));
   const activeConnectIds = new Set(channels.map((channel) => channel.id));
   const messages: GerehAppState['messages'] = { ...state.messages };

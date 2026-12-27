@@ -44,6 +44,7 @@ export interface CyrusReactionView {
   commentCount: number;
   saved: boolean;
   pendingLike: boolean;
+  isFollowing?: boolean;
 }
 
 export interface CyrusSocial {
@@ -63,6 +64,7 @@ interface PlaybackActions {
   onSave: (post: CyrusViewPost) => void;
   onShare: (post: CyrusViewPost) => void;
   onAuthor: (post: CyrusViewPost) => void;
+  onFollow?: (post: CyrusViewPost) => void;
   onDelete: (post: CyrusViewPost) => void;
   onMesh: () => void;
 }
@@ -165,7 +167,7 @@ export function CyrusModerationSheet({ post, own, social, onClose, startWith }: 
           : <button type="button" className="is-danger" onClick={() => setMode('block')}><ShieldBan size={16} /> مسدود کردن پیج</button>)}
         {social.owner && !own && !post.sample && <>
           <span className="cyrus-mod-label">اقدامات مالک برنامه (برای همهٔ کاربران)</span>
-          <button type="button" className="is-danger" onClick={() => setMode('takedown')}><ShieldOff size={16} /> حذف این انتشار از کورش</button>
+          <button type="button" className="is-danger" onClick={() => setMode('takedown')}><ShieldOff size={16} /> حذف این انتشار از ایران‌ستاگرام</button>
           {isBanned
             ? <button type="button" onClick={() => void run(() => social.onModerate('unban', { author: post.author, reason: 'رفع مسدودی توسط مالک' }), 'مسدودی این کاربر برداشته شد.')}><ShieldCheck size={16} /> رفع مسدودی کاربر</button>
             : <button type="button" className="is-danger" onClick={() => setMode('ban')}><ShieldBan size={16} /> مسدودسازی کل پیج کاربر</button>}
@@ -190,7 +192,7 @@ export function CyrusModerationSheet({ post, own, social, onClose, startWith }: 
       {(mode === 'block' || mode === 'ban') && <div className="cyrus-mod-form">
         <p>{mode === 'block'
           ? 'ریلزها، استوری‌ها، کامنت‌ها و پیام‌های مستقیم این کاربر روی دستگاه شما پنهان می‌شود. او متوجه نمی‌شود.'
-          : 'این کاربر برای همهٔ کاربران ایران مسدود می‌شود و محتوایش در کورش نمایش داده نمی‌شود. این اقدام امضای مالک برنامه را دارد.'}</p>
+          : 'این کاربر برای همهٔ کاربران ایران مسدود می‌شود و محتوایش در ایران‌ستاگرام نمایش داده نمی‌شود. این اقدام امضای مالک برنامه را دارد.'}</p>
         <input value={note} onChange={(e) => setNote(e.target.value)} maxLength={120} placeholder="دلیل (اختیاری، برای فهرست مدیریت)" dir="auto" />
         <div className="cyrus-mod-buttons">
           <button type="button" onClick={() => setMode(null)}>انصراف</button>
@@ -201,7 +203,7 @@ export function CyrusModerationSheet({ post, own, social, onClose, startWith }: 
         </div>
       </div>}
       {mode === 'takedown' && <div className="cyrus-mod-form">
-        <p>این ریلز از فید کورش همهٔ کاربران حذف می‌شود. برای اعمال تغییر در برنامه‌های نصب‌شده، کلید عمومی مالک باید در تنظیمات برنامه ثبت شده باشد.</p>
+        <p>این ریلز از فید ایران‌ستاگرام همهٔ کاربران حذف می‌شود. برای اعمال تغییر در برنامه‌های نصب‌شده، کلید عمومی مالک باید در تنظیمات برنامه ثبت شده باشد.</p>
         <input value={note} onChange={(e) => setNote(e.target.value)} maxLength={120} placeholder="دلیل (اختیاری)" dir="auto" />
         <div className="cyrus-mod-buttons">
           <button type="button" onClick={() => setMode(null)}>انصراف</button>
@@ -314,10 +316,22 @@ function CyrusStage({ post, reaction, actions, social, mesh, assetVersion, own, 
       {src && !failed && <button type="button" className="cyrus-play-surface" aria-label={playing ? 'توقف پخش' : 'ادامه پخش'} onClick={() => setPlaying(!playing)}>{!playing && <Play size={44} fill="currentColor" />}</button>}
 
       <div className="cyrus-stage-info">
-        <button type="button" className="cyrus-stage-author" onClick={() => actions.onAuthor(post)} disabled={post.sample}>
-          <Avatar name={post.profile.name} color={pickAvatarColor(post.author)} src={post.profile.avatar} size="sm" />
-          <span><strong>{post.profile.name}</strong><small dir={post.sample ? 'rtl' : 'ltr'}>{post.sample ? 'ریلز نمونه' : `@${post.profile.username}`}</small></span>
-        </button>
+        <div className="cyrus-stage-author-row">
+          <button type="button" className="cyrus-stage-author" onClick={() => actions.onAuthor(post)} disabled={post.sample}>
+            <Avatar name={post.profile.name} color={pickAvatarColor(post.author)} src={post.profile.avatar} size="sm" />
+            <span><strong>{post.profile.name}</strong><small dir={post.sample ? 'rtl' : 'ltr'}>{post.sample ? 'ریلز نمونه' : `@${post.profile.username}`}</small></span>
+          </button>
+          {!own && !post.sample && actions.onFollow && (
+            <button
+              type="button"
+              className={`cyrus-follow-btn ${reaction.isFollowing ? 'is-following' : ''}`}
+              aria-pressed={Boolean(reaction.isFollowing)}
+              onClick={() => actions.onFollow?.(post)}
+            >
+              {reaction.isFollowing ? 'دنبال می‌کنید' : 'دنبال کردن'}
+            </button>
+          )}
+        </div>
         {post.caption && <p dir="auto">{post.caption}</p>}
         {deletePrompt && <div className="theater-confirm"><span>این انتشار حذف شود؟</span><button type="button" onClick={() => { setDeletePrompt(false); actions.onDelete(post); }}>حذف</button><button type="button" onClick={() => setDeletePrompt(false)}>انصراف</button></div>}
       </div>

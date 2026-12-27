@@ -97,6 +97,7 @@ interface ChatWindowProps {
   onJoinInvite: (payload: string) => void;
   onNotify: (msg: string) => void;
   onRefreshChannel?: (connectChannelId: string) => Promise<number>;
+  onSubscribeChannel?: (chatId: string) => void;
 }
 
 const QUICK_REACTIONS = ['👍', '❤️', '🔥', '😂', '👏', '🔐'];
@@ -182,6 +183,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   onJoinInvite,
   onNotify,
   onRefreshChannel,
+  onSubscribeChannel,
 }) => {
   const [text, setText] = useState('');
   const [replyTo, setReplyTo] = useState<MessageReplyRef | null>(null);
@@ -1372,7 +1374,16 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       {/* Bottom Composer or Read-Only Channel Mute Footer */}
       <div className="relative z-20 px-2.5 sm:px-6 pb-3 pt-1">
         <div className="max-w-3xl mx-auto">
-          {chat.connectChannelId ? (
+          {chat.kind === 'channel' && !chat.isOwner && !chat.connectChannelId && chat.isSubscribed === false && onSubscribeChannel ? (
+            <button
+              type="button"
+              onClick={() => onSubscribeChannel(chat.id)}
+              className="w-full h-12 rounded-2xl shadow-md flex items-center justify-center gap-2 text-sm font-bold text-white cursor-pointer transition-transform active:scale-[0.99]"
+              style={{ backgroundColor: 'var(--tg-accent)' }}
+            >
+              <span>مشترک شدن در کانال</span>
+            </button>
+          ) : chat.connectChannelId ? (
             <button
               type="button"
               disabled={refreshing || !onRefreshChannel}

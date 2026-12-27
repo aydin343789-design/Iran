@@ -135,6 +135,13 @@ import {
   readConnectSnapshot,
   writeConnectSnapshot,
 } from './core/connectChat';
+import {
+  fetchChannelSubscribers,
+  signChannelSubscription,
+  submitChannelSubscriptionRemote,
+  verifyChannelSubscription,
+  type SignedChannelSubscription,
+} from './core/usernameRegistry';
 import { fetchBotUpdates, rememberBotChat, resolveBotConfig, sendBotMessage, type BotPlatform } from './core/bots';
 import { downloadBotMedia, outgoingKind, sendBotFile, type OutgoingBotFile } from './core/botMedia';
 import { AI_CHAT_ID, aiMessage, appendChatMessage, askAi, buildAiMessages, buildAutoReply, ensureAiChat } from './core/ai';
@@ -274,8 +281,10 @@ function relayTopics(state: GerehAppState, cyrusExtra: string[] = []): string[] 
     `${RELAY_PREFIX}/dm/${state.identity.mailboxTag}`,
     `${RELAY_PREFIX}/ack/${state.identity.mailboxTag}`,
     cyrusTopics.feed(),
+    cyrusTopics.followAll(),
     cyrusTopics.bans(),
     cyrusTopics.takedowns(),
+    'gereh/v2/chsub/+/+',
     ...cyrusExtra,
   ];
   for (const chat of state.chats) {
@@ -726,14 +735,18 @@ export function App() {
     }
   }, []);
 
-  const applyConnectSnapshot = useCallback((channels: ConnectChannel[], posts: ConnectPostsByChannel) => {
+  const applyConnectSnapshot = useCallback((channels: ConnectChannel[], posts: ConnectPostsByChannel, extraAllowed?: string[]) => {
     const current = stateRef.current;
     if (!current) return;
     writeConnectSnapshot(channels, posts);
-    const next = mergeConnectSnapshot(current, channels, posts);
+    const baseAllowed = Array.isArray(current.settings?.subscribedConnectChannels)
+      ? current.settings.subscribedConnectChannels
+      : current.chats.map((c) => c.connectChannelId).filter((id): id is string => Boolean(id));
+    const allowedSet = new Set([...baseAllowed, ...(extraAllowed || [])]);
+    const next = mergeConnectSnapshot(current, channels, posts, allowedSet);
     stateRef.current = next;
     setState(next);
-    void hydrateAvatars(channels);
+    void hydrateAvatars(channels.filter((ch) => allowedSet.has(ch.id)));
   }, [hydrateAvatars]);
 
   // Imported Telegram channels live in the same chats/messages store as every
@@ -1310,7 +1323,7 @@ export function App() {
         notify(`کامنت جدید از ${name} روی ریلز شما`);
         if (document.hidden && cur.settings.systemNotifications !== false) {
           // The event was claimed above before the in-app toast. Do not claim it again.
-          void showSystemNotification('کامنت جدید در کورش بزرگ', `${name}: ${comment.text.slice(0, 80)}`, { tag: eventId });
+          void showSystemNotification('کامنت جدید در ایران‌ستاگرام', `${name}: ${comment.text.slice(0, 80)}`, { tag: eventId });
         }
       },
       loadAsset: async (id) => meshRef.current?.storage.get(id),
@@ -1553,9 +1566,34 @@ export function App() {
         {
           onStatus: setRelayStatus,
           onMessage: (topic, payload) => {
-            // 0. Global Cyrus feed (reels, likes, comments, moderation, reel media)
+            // 0. Global Cyrus/Iranstagram feed (reels, likes, follows, comments, moderation, reel media)
             if (isCyrusNetTopic(topic)) {
               netRef.current?.handleMessage(topic, payload);
+              return;
+            }
+            // 0b. Signed real channel subscribe/unsubscribe events (deduplicated by Ed25519 pubkey)
+            if (topic.startsWith('gereh/v2/chsub/')) {
+              try {
+                const sub = JSON.parse(payload) as SignedChannelSubscription;
+                if (!verifyChannelSubscription(sub)) return;
+                setState((prev) => {
+                  if (!prev) return prev;
+                  let changed = false;
+                  const chats = prev.chats.map((c) => {
+                    const chId = c.channelId || c.id;
+                    if (c.kind !== 'channel' || chId !== sub.channelId) return c;
+                    const existingKeys = new Set(c.subscriberKeys || []);
+                    const has = existingKeys.has(sub.ed25519Public);
+                    if (sub.active && has) return c;
+                    if (!sub.active && !has) return c;
+                    if (sub.active) existingKeys.add(sub.ed25519Public);
+                    else existingKeys.delete(sub.ed25519Public);
+                    changed = true;
+                    return { ...c, subscriberKeys: [...existingKeys], estimatedSubscribers: existingKeys.size };
+                  });
+                  return changed ? { ...prev, chats } : prev;
+                });
+              } catch { /* ignore malformed chsub */ }
               return;
             }
             // 1. Short-link retained response
@@ -3149,6 +3187,116 @@ export function App() {
     window.history.replaceState({ pasargadGuard: false }, '', url);
   };
 
+  const subscribePersonalConnectChannel = useCallback((channelId: string) => {
+    const cleanId = channelId.trim();
+    if (!cleanId) return;
+    setState((prev) => {
+      if (!prev) return prev;
+      const existing = Array.isArray(prev.settings.subscribedConnectChannels)
+        ? prev.settings.subscribedConnectChannels
+        : prev.chats.map((c) => c.connectChannelId).filter((id): id is string => Boolean(id));
+      const nextSub = Array.from(new Set([...existing, cleanId]));
+      const targetChatId = connectChatId(cleanId);
+      const removedChatIds = (prev.removedChatIds || []).filter((id) => id !== targetChatId);
+      const next = {
+        ...prev,
+        removedChatIds,
+        settings: { ...prev.settings, subscribedConnectChannels: nextSub },
+      };
+      stateRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const handleDeleteContact = useCallback((contactId: string) => {
+    const dmChatId = `dm-${contactId}`;
+    setState((prev) => {
+      if (!prev) return prev;
+      const targetContact = prev.contacts.find((c) => c.id === contactId);
+      const messages = { ...prev.messages };
+      delete messages[dmChatId];
+      const next = {
+        ...prev,
+        contacts: prev.contacts.filter((c) => c.id !== contactId),
+        chats: prev.chats.filter((c) => c.id !== dmChatId && c.contactId !== contactId),
+        messages,
+      };
+      stateRef.current = next;
+      if (targetContact) notify(`مخاطب «${targetContact.displayName}» حذف شد.`);
+      return next;
+    });
+    if (activeChatId === dmChatId) {
+      setActiveChatId('');
+      setMobileShowChat(false);
+    }
+  }, [activeChatId, notify]);
+
+  const handleToggleSubscribeChannel = useCallback((chatId: string, subscribe: boolean) => {
+    const cur = stateRef.current;
+    if (!cur?.identity) return;
+    const chat = cur.chats.find((c) => c.id === chatId);
+    if (!chat || chat.kind !== 'channel') return;
+    const channelId = chat.channelId || chat.id;
+    const myPub = cur.identity.ed25519Public;
+    // Optimistically update local subscription state & deduplicated key set
+    setState((prev) => {
+      if (!prev) return prev;
+      const chats = prev.chats.map((c) => {
+        if (c.id !== chatId) return c;
+        const keys = new Set(c.subscriberKeys || []);
+        if (subscribe) keys.add(myPub);
+        else keys.delete(myPub);
+        return {
+          ...c,
+          isSubscribed: subscribe,
+          subscriberKeys: [...keys],
+          estimatedSubscribers: Math.max(keys.size, subscribe ? 1 : 0),
+        };
+      });
+      const next = { ...prev, chats };
+      stateRef.current = next;
+      return next;
+    });
+    const signed = signChannelSubscription(cur.identity, channelId, subscribe);
+    relayRef.current?.publish(`gereh/v2/chsub/${channelId}/${myPub}`, JSON.stringify(signed), true);
+    void submitChannelSubscriptionRemote(cur.identity, channelId, subscribe).then((res) => {
+      if (res.ok && typeof res.count === 'number') {
+        setState((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            chats: prev.chats.map((c) => (c.id === chatId ? { ...c, estimatedSubscribers: res.count } : c)),
+          };
+        });
+      }
+    });
+    notify(subscribe ? `در کانال «${chat.title}» مشترک شدید.` : `اشتراک کانال «${chat.title}» لغو شد.`);
+  }, [notify]);
+
+  // Refresh real subscriber count from persistent relay when opening a channel
+  useEffect(() => {
+    if (!activeChatId || !browserOnline) return;
+    const chat = stateRef.current?.chats.find((c) => c.id === activeChatId);
+    if (!chat || chat.kind !== 'channel' || chat.connectChannelId) return;
+    const channelId = chat.channelId || chat.id;
+    let cancelled = false;
+    void fetchChannelSubscribers(channelId).then((data) => {
+      if (cancelled || !data) return;
+      setState((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          chats: prev.chats.map((c) => {
+            if (c.id !== activeChatId) return c;
+            const merged = new Set([...(c.subscriberKeys || []), ...data.subscribers]);
+            return { ...c, subscriberKeys: [...merged], estimatedSubscribers: Math.max(data.count, merged.size) };
+          }),
+        };
+      });
+    });
+    return () => { cancelled = true; };
+  }, [activeChatId, browserOnline]);
+
   const addTelegramChannelFromRoutes = async (username: string) => {
     const cur = stateRef.current;
     if (!cur?.identity) return;
@@ -3158,11 +3306,13 @@ export function App() {
       return;
     }
     try {
-      await connectAddChannel(url, cur.identity, username);
+      const added = await connectAddChannel(url, cur.identity, username);
+      const addedId = added?.channel?.id || `tg_${username.trim().replace(/^@/, '').toLowerCase()}`;
+      subscribePersonalConnectChannel(addedId);
       const snapshot = await connectListSnapshot(url);
-      applyConnectSnapshot(snapshot.channels, snapshot.posts);
+      applyConnectSnapshot(snapshot.channels, snapshot.posts, [addedId]);
       navigate('chats');
-      notify(`کانال @${username} به گفتگوها اضافه شد.`);
+      notify(`کانال @${username} فقط برای شما به گفتگوها اضافه شد.`);
     } catch (e) {
       notify((e as Error).message || 'افزودن کانال انجام نشد.');
     }
@@ -3220,7 +3370,7 @@ export function App() {
         </button>
         <nav className="pas-desktop-nav" aria-label="بخش‌های ایران">
           <button type="button" className={section === 'chats' ? 'is-active' : ''} onClick={() => navigate('chats')}><MessageCircle size={17} /> گفتگوها</button>
-              <button type="button" className={section === 'cyrus' ? 'is-active' : ''} onClick={() => navigate('cyrus')}><Film size={17} /> کورش بزرگ</button>
+              <button type="button" className={section === 'cyrus' ? 'is-active' : ''} onClick={() => navigate('cyrus')}><Film size={17} /> ایران‌ستاگرام</button>
               <button type="button" className={section === 'connect' ? 'is-active' : ''} onClick={() => navigate('connect')}><Radio size={17} /> Connect</button>
               <button type="button" className={section === 'routes' ? 'is-active' : ''} onClick={() => navigate('routes')}><Globe2 size={17} /> مسیرهای تلگرام</button>
         </nav>
@@ -3240,6 +3390,7 @@ export function App() {
         settings={state.settings}
         notify={notify}
         onSnapshot={applyConnectSnapshot}
+        onChannelAdded={subscribePersonalConnectChannel}
         onAdded={() => navigate('chats')}
       /> : section === 'cyrus' ? (
         <CyrusHome identity={identity} library={state.cyrus || EMPTY_CYRUS} records={cyrusRecords} mesh={mesh}
@@ -3324,7 +3475,7 @@ export function App() {
             },
             {
               id: 'cyrus',
-              label: 'کورش بزرگ',
+              label: 'ایران‌ستاگرام',
               active: section === 'cyrus' && !contactsOpen && !settingsOpen,
               icon: <Film size={21} strokeWidth={1.9} />,
               onClick: () => navigate('cyrus'),
@@ -3382,6 +3533,7 @@ export function App() {
           onBack={closeChat}
           onSendMessage={sendMessage}
           onRefreshChannel={refreshConnectChannel}
+          onSubscribeChannel={(cid) => handleToggleSubscribeChannel(cid, true)}
           onDeleteMessage={(chatId, msgId) =>
             setState((prev) =>
               prev
@@ -3424,6 +3576,8 @@ export function App() {
           contact={activeContact}
           allContacts={state.contacts}
           onClose={() => setInfoOpen(false)}
+          onDeleteContact={handleDeleteContact}
+          onToggleSubscribeChannel={handleToggleSubscribeChannel}
           onToggleVerifyContact={(id) =>
             setState((prev) =>
               prev
@@ -3642,6 +3796,7 @@ export function App() {
           navigator.clipboard?.writeText(myShortLink);
           notify(`لینک دعوت شما برای ${contact.displayName} کپی شد.`);
         }}
+        onDeleteContact={handleDeleteContact}
       />
 
       <IdentityModal
@@ -3656,7 +3811,11 @@ export function App() {
                   identity: {
                     ...prev.identity,
                     ...patch,
-                    ...(patch.displayName ? { handle: makeHandle(patch.displayName, prev.identity.id) } : {}),
+                    ...(patch.username
+                      ? { handle: `@${patch.username}` }
+                      : patch.displayName && !prev.identity.username
+                        ? { handle: makeHandle(patch.displayName, prev.identity.id) }
+                        : {}),
                   },
                   chats:
                     'avatarUrl' in patch

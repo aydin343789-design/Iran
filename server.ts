@@ -231,6 +231,100 @@ async function startServer() {
     res.json({ ok: true, removed, stats: relayDb.getStats() });
   });
 
+  // -------------------------------------------------------------------------
+  // Globally Unique Username Registry (zero private info stored/returned)
+  // -------------------------------------------------------------------------
+  app.get('/api/v1/usernames/check', (req, res) => {
+    const raw = String(req.query.u || '');
+    const pk = String(req.query.pk || '');
+    const normalized = raw.trim().replace(/^@+/, '').toLowerCase();
+    if (!/^[a-z0-9._]{3,24}$/.test(normalized) || normalized.startsWith('.') || normalized.endsWith('.') || normalized.includes('..')) {
+      return res.status(400).json({ ok: false, available: false, username: normalized, error: 'فرمت شناسه کاربری نامعتبر است.' });
+    }
+    const existing = relayDb.lookupUsername(normalized);
+    if (!existing) {
+      return res.json({ ok: true, available: true, username: normalized });
+    }
+    const ownedByMe = Boolean(pk && existing.ed25519Public === pk);
+    return res.json({
+      ok: true,
+      available: ownedByMe,
+      ownedByMe,
+      username: existing.username,
+    });
+  });
+
+  app.get('/api/v1/usernames/lookup', (req, res) => {
+    const raw = String(req.query.u || '');
+    const found = relayDb.lookupUsername(raw);
+    if (!found) return res.status(404).json({ ok: false, error: 'شناسه پیدا نشد.' });
+    res.json({ ok: true, username: found.username, ed25519Public: found.ed25519Public, createdAt: found.createdAt });
+  });
+
+  app.post('/api/v1/usernames/claim', (req, res) => {
+    const body = req.body as { username?: string; ed25519Public?: string; createdAt?: number; sig?: string } | null;
+    if (!body || typeof body !== 'object') {
+      return res.status(400).json({ ok: false, code: 'INVALID_CLAIM', error: 'درخواست نامعتبر است.' });
+    }
+    const result = relayDb.claimUsername({
+      username: String(body.username || '').trim().replace(/^@+/, '').toLowerCase(),
+      ed25519Public: String(body.ed25519Public || ''),
+      createdAt: Number(body.createdAt),
+      sig: String(body.sig || ''),
+    });
+    if (!result.ok) {
+      const status = result.code === 'USERNAME_TAKEN' ? 409 : 400;
+      return res.status(status).json(result);
+    }
+    for (const peer of meshClients) {
+      safeSend(peer.socket, {
+        op: 'username_claimed',
+        username: result.username,
+        ed25519Public: result.ed25519Public,
+        createdAt: result.createdAt,
+      });
+    }
+    return res.json(result);
+  });
+
+  // -------------------------------------------------------------------------
+  // Real Deduplicated Channel Subscriber Counts (Ed25519-signed)
+  // -------------------------------------------------------------------------
+  app.get('/api/v1/channels/:channelId/subscribers', (req, res) => {
+    const channelId = String(req.params.channelId || '');
+    if (!/^[A-Za-z0-9_-]{3,64}$/.test(channelId)) {
+      return res.status(400).json({ ok: false, error: 'شناسه کانال نامعتبر است.' });
+    }
+    const data = relayDb.getChannelSubscribers(channelId);
+    res.json({ ok: true, channelId, ...data });
+  });
+
+  app.post('/api/v1/channels/:channelId/subscribers', (req, res) => {
+    const channelId = String(req.params.channelId || '');
+    const body = req.body as { ed25519Public?: string; active?: boolean; createdAt?: number; sig?: string } | null;
+    if (!/^[A-Za-z0-9_-]{3,64}$/.test(channelId) || !body) {
+      return res.status(400).json({ ok: false, error: 'درخواست نامعتبر است.' });
+    }
+    const result = relayDb.recordChannelSubscription({
+      channelId,
+      ed25519Public: String(body.ed25519Public || ''),
+      active: Boolean(body.active),
+      createdAt: Number(body.createdAt),
+      sig: String(body.sig || ''),
+    });
+    if (!result.ok) return res.status(400).json(result);
+    for (const peer of meshClients) {
+      safeSend(peer.socket, {
+        op: 'channel_sub',
+        channelId,
+        count: result.count,
+        ed25519Public: String(body.ed25519Public || ''),
+        active: Boolean(body.active),
+      });
+    }
+    return res.json(result);
+  });
+
   // Connect status
   app.get('/api/v1/connect/status', (_req, res) => {
     res.json({

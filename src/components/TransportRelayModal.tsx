@@ -16,7 +16,14 @@ import {
 import { formatBytesFa, formatTimeFa, toFaDigits } from '../core/encoding';
 import { GOOGLE_RELAY_APPS_SCRIPT } from '../core/kotlinSpec';
 import type { RelayConnectionSnapshot } from '../core/mqttRelay';
-import type { BlindRelayEnvelope, BlindRelayNode, TransportConfig } from '../core/types';
+import {
+  probeRelayBatch,
+  rankRelaysByRegionAndLatency,
+  regionLabel,
+  RELAY_REGION_OPTIONS,
+  type RelayProbeResult,
+} from '../core/relayProbe';
+import type { BlindRelayEnvelope, BlindRelayNode, RelayRegion, TransportConfig } from '../core/types';
 
 interface TransportRelayModalProps {
   open: boolean;
@@ -63,10 +70,28 @@ export const TransportRelayModal: React.FC<TransportRelayModalProps> = ({
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
   const [kind, setKind] = useState<BlindRelayNode['kind']>('google-apps-script');
+  const [region, setRegion] = useState<RelayRegion>('auto');
+  const [probes, setProbes] = useState<Record<string, RelayProbeResult>>({});
+  const [probing, setProbing] = useState(false);
   const [isPublic, setIsPublic] = useState(false);
   const [showScript, setShowScript] = useState(false);
 
   if (!open) return null;
+
+  const rankedRelays = rankRelaysByRegionAndLatency(relays, region, probes);
+
+  const runProbe = async () => {
+    if (probing) return;
+    setProbing(true);
+    try {
+      const results = await probeRelayBatch(relays.map((r) => r.url));
+      setProbes((prev) => ({ ...prev, ...results }));
+      const reachable = Object.values(results).filter((r) => r.reachable).length;
+      onNotify(`بررسی پینگ انجام شد: ${toFaDigits(reachable)} رلهٔ در دسترس (بدون ردیابی موقعیت).`);
+    } finally {
+      setProbing(false);
+    }
+  };
 
   const handleAdd = (e: React.FormEvent) => {
     e.preventDefault();
@@ -276,11 +301,49 @@ export const TransportRelayModal: React.FC<TransportRelayModalProps> = ({
           {tab === 'relays' && (
             <>
               <p className="text-[11px] leading-relaxed" style={{ color: 'var(--tg-text-secondary)' }}>
-                رله کور سرور پیام‌رسان حساب نمی‌شود؛ هیچ حساب کاربری، نام یا کلیدی ندارد و تنها بایت‌های مهرشده را با یک برچسب هش‌شده موقتاً نگهداری می‌کند.
+                رله کور سرور پیام‌رسان حساب نمی‌شود؛ هیچ حساب کاربری، نام، شماره یا موقعیت جغرافیایی ذخیره نمی‌کند و فقط بسته‌های رمزشده را جابه‌جا می‌کند.
               </p>
 
+              <div
+                className="p-3 rounded-2xl border space-y-2"
+                style={{ backgroundColor: 'var(--tg-code-bg)', borderColor: 'var(--tg-border)' }}
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="font-bold text-[11px]">انتخاب منطقه (دستی · بدون GPS/IP)</span>
+                  <button
+                    type="button"
+                    onClick={() => { void runProbe(); }}
+                    disabled={probing}
+                    className="px-2.5 py-1 rounded-lg text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                    style={{ backgroundColor: 'var(--tg-accent-soft)', color: 'var(--tg-accent)' }}
+                  >
+                    <RefreshCw size={11} className={probing ? 'animate-spin' : ''} />
+                    {probing ? 'در حال سنجش پینگ…' : 'سنجش سرعت رله‌ها'}
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {RELAY_REGION_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setRegion(opt.id)}
+                      className="px-2.5 py-1 rounded-lg text-[10.5px] font-semibold cursor-pointer border transition-colors"
+                      style={{
+                        backgroundColor: region === opt.id ? 'var(--tg-accent)' : 'var(--tg-bg)',
+                        borderColor: region === opt.id ? 'var(--tg-accent)' : 'var(--tg-border)',
+                        color: region === opt.id ? '#fff' : 'var(--tg-text-secondary)',
+                      }}
+                    >
+                      {opt.shortLabel}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div className="space-y-2">
-                {relays.map((r) => (
+                {rankedRelays.map((r) => {
+                  const p = probes[r.url];
+                  return (
                   <div
                     key={r.id}
                     className="p-3 rounded-2xl border space-y-1.5"
@@ -301,6 +364,25 @@ export const TransportRelayModal: React.FC<TransportRelayModalProps> = ({
                           >
                             {r.isPublic ? 'عمومی' : 'شخصی'}
                           </span>
+                          {r.region && (
+                            <span
+                              className="text-[10px] px-1.5 py-0.5 rounded-full"
+                              style={{ backgroundColor: 'var(--tg-search-bg)', color: 'var(--tg-text-secondary)' }}
+                            >
+                              {regionLabel(r.region)}
+                            </span>
+                          )}
+                          {p && (
+                            <span
+                              className="text-[10px] px-1.5 py-0.5 rounded-full tabular-nums"
+                              style={{
+                                backgroundColor: p.reachable ? 'var(--tg-green-soft)' : 'var(--tg-danger-soft)',
+                                color: p.reachable ? 'var(--tg-green)' : 'var(--tg-danger)',
+                              }}
+                            >
+                              {p.reachable && p.latencyMs !== null ? `${toFaDigits(p.latencyMs)} ms` : 'دسترس‌ناپذیر'}
+                            </span>
+                          )}
                         </div>
                         <div className="font-mono-ltr text-[10.5px] truncate opacity-75 mt-0.5">
                           {r.url}
@@ -331,7 +413,8 @@ export const TransportRelayModal: React.FC<TransportRelayModalProps> = ({
                       </div>
                     )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
 
               {showAddForm ? (
@@ -365,8 +448,9 @@ export const TransportRelayModal: React.FC<TransportRelayModalProps> = ({
                       style={{ backgroundColor: 'var(--tg-bg)', borderColor: 'var(--tg-border)' }}
                     >
                       <option value="mqtt-websocket">رله عمومی MQTT WebSocket</option>
+                      <option value="nostr-relay">رله عمومی Nostr (NIP-01)</option>
                       <option value="google-apps-script">رله گوگل (Apps Script)</option>
-                      <option value="websocket">رله WebSocket (داوطلب / Nostr-style)</option>
+                      <option value="websocket">رله WebSocket (داوطلب)</option>
                     </select>
                     <label className="inline-flex items-center gap-1.5 text-[11px] cursor-pointer">
                       <input

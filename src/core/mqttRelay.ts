@@ -41,6 +41,8 @@ export const PUBLIC_RELAY_BROKERS = ENV_BROKERS.length > 0
       'wss://broker.emqx.io:8084/mqtt',
       'wss://broker.hivemq.com:8884/mqtt',
       'wss://test.mosquitto.org:8081/mqtt',
+      'wss://broker-cn.emqx.io:8084/mqtt',
+      'wss://public.mqtthq.com:8084/mqtt',
     ];
 
 const encoder = new TextEncoder();

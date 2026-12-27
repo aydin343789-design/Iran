@@ -7,6 +7,7 @@ import {
   Plus,
   Search,
   ShieldCheck,
+  Trash2,
   UserPlus,
   Users,
   X,
@@ -26,6 +27,7 @@ interface ContactsModalProps {
   onCreateGroup: () => void;
   onCreateChannel: () => void;
   onInviteContact: (contact: Contact) => void;
+  onDeleteContact?: (contactId: string) => void;
 }
 
 type ContactsTab = 'contacts' | 'groups' | 'channels';
@@ -41,9 +43,11 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
   onCreateGroup,
   onCreateChannel,
   onInviteContact,
+  onDeleteContact,
 }) => {
   const [tab, setTab] = useState<ContactsTab>('contacts');
   const [query, setQuery] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const groups = useMemo(() => chats.filter((c) => c.kind === 'group'), [chats]);
   const channels = useMemo(() => chats.filter((c) => c.kind === 'channel'), [chats]);
@@ -233,14 +237,51 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                       </span>
                     </span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => onInviteContact(contact)}
-                    className="px-2.5 py-1.5 rounded-lg text-[10.5px] font-bold shrink-0 cursor-pointer"
-                    style={{ backgroundColor: 'var(--tg-accent-soft)', color: 'var(--tg-accent)' }}
-                  >
-                    دعوت
-                  </button>
+                  {confirmDeleteId === contact.id ? (
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onDeleteContact?.(contact.id);
+                          setConfirmDeleteId(null);
+                        }}
+                        className="px-2 py-1.5 rounded-lg text-[10px] font-bold text-white cursor-pointer"
+                        style={{ backgroundColor: 'var(--tg-danger)' }}
+                      >
+                        حذف
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="px-2 py-1.5 rounded-lg text-[10px] font-semibold cursor-pointer"
+                        style={{ backgroundColor: 'var(--tg-search-bg)', color: 'var(--tg-text-secondary)' }}
+                      >
+                        لغو
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onInviteContact(contact)}
+                        className="px-2.5 py-1.5 rounded-lg text-[10.5px] font-bold cursor-pointer"
+                        style={{ backgroundColor: 'var(--tg-accent-soft)', color: 'var(--tg-accent)' }}
+                      >
+                        دعوت
+                      </button>
+                      {onDeleteContact && (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(contact.id)}
+                          aria-label={`حذف مخاطب ${contact.displayName}`}
+                          className="p-1.5 rounded-lg cursor-pointer hover:bg-[var(--tg-danger-soft)]"
+                          style={{ color: 'var(--tg-danger)' }}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               ))
             )}

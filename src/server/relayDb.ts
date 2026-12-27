@@ -10,6 +10,14 @@ import path from 'node:path';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { base64UrlToBytes, bytesToHex, utf8ToBytes } from '../core/encoding.ts';
+import {
+  CHANNEL_ID_RE,
+  validateUsernameFormat,
+  verifyChannelSubscription,
+  verifyUsernameClaim,
+  type SignedChannelSubscription,
+  type SignedUsernameClaim,
+} from '../core/usernameRegistry.ts';
 
 export interface PersistedRelayBundle {
   id: string;
@@ -234,6 +242,23 @@ export class PersistentRelayDb {
         name TEXT PRIMARY KEY,
         value INTEGER NOT NULL DEFAULT 0
       );
+
+      CREATE TABLE IF NOT EXISTS username_claims (
+        username TEXT PRIMARY KEY,
+        pubkey TEXT UNIQUE NOT NULL,
+        created_at INTEGER NOT NULL,
+        sig TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS channel_subscribers (
+        channel_id TEXT NOT NULL,
+        pubkey TEXT NOT NULL,
+        active INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        sig TEXT NOT NULL,
+        PRIMARY KEY (channel_id, pubkey)
+      );
+      CREATE INDEX IF NOT EXISTS idx_chsub_channel_active ON channel_subscribers(channel_id, active);
     `);
 
     const seedMetric = this.db.prepare(
@@ -439,6 +464,104 @@ export class PersistentRelayDb {
       seenCacheEntries: Number(seen.cnt || 0),
       ...this.getMetrics(),
     };
+  }
+
+  // -------------------------------------------------------------------------
+  // Globally Unique Username Registry (Ed25519-signed, zero private info)
+  // -------------------------------------------------------------------------
+  lookupUsername(rawUsername: string): { username: string; ed25519Public: string; createdAt: number } | null {
+    const fmt = validateUsernameFormat(rawUsername);
+    if (!fmt.ok) return null;
+    const row = this.db
+      .prepare('SELECT username, pubkey AS ed25519Public, created_at AS createdAt FROM username_claims WHERE username = ?')
+      .get(fmt.username) as { username: string; ed25519Public: string; createdAt: number } | undefined;
+    return row || null;
+  }
+
+  lookupUsernameByPubkey(pubkey: string): { username: string; ed25519Public: string; createdAt: number } | null {
+    const row = this.db
+      .prepare('SELECT username, pubkey AS ed25519Public, created_at AS createdAt FROM username_claims WHERE pubkey = ?')
+      .get(pubkey) as { username: string; ed25519Public: string; createdAt: number } | undefined;
+    return row || null;
+  }
+
+  claimUsername(claim: SignedUsernameClaim):
+    | { ok: true; username: string; ed25519Public: string; createdAt: number }
+    | { ok: false; code: 'INVALID_CLAIM' | 'USERNAME_TAKEN' | 'STALE_CLAIM'; error: string } {
+    const fmt = validateUsernameFormat(claim?.username || '');
+    if (!fmt.ok) return { ok: false, code: 'INVALID_CLAIM', error: fmt.error };
+    if (!verifyUsernameClaim(claim)) {
+      return { ok: false, code: 'INVALID_CLAIM', error: 'امضای دیجیتال شناسه نامعتبر است.' };
+    }
+    const existingByName = this.db
+      .prepare('SELECT username, pubkey, created_at AS createdAt FROM username_claims WHERE username = ?')
+      .get(fmt.username) as { username: string; pubkey: string; createdAt: number } | undefined;
+    if (existingByName && existingByName.pubkey !== claim.ed25519Public) {
+      return { ok: false, code: 'USERNAME_TAKEN', error: 'این شناسه کاربری قبلاً توسط شخص دیگری ثبت شده است.' };
+    }
+    const existingByPub = this.db
+      .prepare('SELECT username, created_at AS createdAt FROM username_claims WHERE pubkey = ?')
+      .get(claim.ed25519Public) as { username: string; createdAt: number } | undefined;
+    if (existingByPub && existingByPub.createdAt > claim.createdAt) {
+      return { ok: false, code: 'STALE_CLAIM', error: 'درخواست قدیمی‌تر از شناسه فعلی است.' };
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (existingByPub && existingByPub.username !== fmt.username) {
+        this.db.prepare('DELETE FROM username_claims WHERE pubkey = ?').run(claim.ed25519Public);
+      }
+      this.db
+        .prepare('INSERT OR REPLACE INTO username_claims (username, pubkey, created_at, sig) VALUES (?, ?, ?, ?)')
+        .run(fmt.username, claim.ed25519Public, claim.createdAt, claim.sig);
+      this.db.exec('COMMIT');
+      return { ok: true, username: fmt.username, ed25519Public: claim.ed25519Public, createdAt: claim.createdAt };
+    } catch {
+      try { this.db.exec('ROLLBACK'); } catch { /* noop */ }
+      return { ok: false, code: 'USERNAME_TAKEN', error: 'این شناسه کاربری قبلاً ثبت شده است.' };
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Real Deduplicated Channel Subscriber Counts (Ed25519-signed)
+  // -------------------------------------------------------------------------
+  recordChannelSubscription(sub: SignedChannelSubscription):
+    | { ok: true; count: number; channelId: string }
+    | { ok: false; code: 'INVALID_SUB' | 'STALE_SUB'; error: string } {
+    if (!verifyChannelSubscription(sub)) {
+      return { ok: false, code: 'INVALID_SUB', error: 'امضای اشتراک کانال نامعتبر است.' };
+    }
+    const existing = this.db
+      .prepare('SELECT updated_at AS updatedAt FROM channel_subscribers WHERE channel_id = ? AND pubkey = ?')
+      .get(sub.channelId, sub.ed25519Public) as { updatedAt: number } | undefined;
+    if (existing && existing.updatedAt > sub.createdAt) {
+      return { ok: false, code: 'STALE_SUB', error: 'رویداد اشتراک قدیمی است.' };
+    }
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO channel_subscribers (channel_id, pubkey, active, updated_at, sig)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(sub.channelId, sub.ed25519Public, sub.active ? 1 : 0, sub.createdAt, sub.sig);
+    return { ok: true, channelId: sub.channelId, count: this.getChannelSubscriberCount(sub.channelId) };
+  }
+
+  getChannelSubscriberCount(channelId: string): number {
+    if (!CHANNEL_ID_RE.test(channelId)) return 0;
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM channel_subscribers WHERE channel_id = ? AND active = 1')
+      .get(channelId) as { cnt: number };
+    return Number(row?.cnt || 0);
+  }
+
+  getChannelSubscribers(channelId: string, limit = 500): { count: number; subscribers: string[] } {
+    if (!CHANNEL_ID_RE.test(channelId)) return { count: 0, subscribers: [] };
+    const count = this.getChannelSubscriberCount(channelId);
+    const rows = this.db
+      .prepare(
+        'SELECT pubkey FROM channel_subscribers WHERE channel_id = ? AND active = 1 ORDER BY updated_at DESC LIMIT ?'
+      )
+      .all(channelId, Math.min(2000, Math.max(1, limit))) as Array<{ pubkey: string }>;
+    return { count, subscribers: rows.map((r) => r.pubkey) };
   }
 
   close() {

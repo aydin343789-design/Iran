@@ -415,3 +415,73 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .msg-like[aria-pressed="true"] { color: #e53935; }
 .msg-like:active { transform: scale(1.25); }
 @media (hover: none) { .msg-like { opacity: .85; } }
+
+/* Iranstagram Reels — Instagram-inspired fullscreen vertical player with crisp white frame */
+.cyrus-stage.is-reel {
+  border: 3px solid #ffffff;
+  border-radius: 22px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.36);
+  background: #05080e;
+  overflow: hidden;
+}
+.cyrus-stage-author-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.cyrus-follow-btn {
+  padding: 5px 12px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-weight: 800;
+  color: #ffffff;
+  border: 1.5px solid #ffffff;
+  background: rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(6px);
+  cursor: pointer;
+  transition: background 0.18s ease, color 0.18s ease, transform 0.12s ease;
+}
+.cyrus-follow-btn:hover {
+  background: rgba(255, 255, 255, 0.28);
+}
+.cyrus-follow-btn.is-following {
+  background: #ffffff;
+  color: #0b1623;
+  border-color: #ffffff;
+}
+.cyrus-follow-btn:active {
+  transform: scale(0.96);
+}
+.cyrus-theater .cyrus-stage.is-reel {
+  border: 3px solid #ffffff;
+  border-radius: 20px;
+}
+.cyrus-profile-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-top: 8px;
+}
+.cyrus-profile-counts span {
+  font-size: 12.5px;
+  color: var(--pas-quiet);
+}
+.cyrus-profile-counts b {
+  color: var(--pas-ink);
+  font-weight: 850;
+  margin-inline-end: 3px;
+}
+@media (max-width: 767px) {
+  .cyrus-stage.is-reel {
+    border: 2px solid #ffffff;
+    border-radius: 16px;
+  }
+  .cyrus-theater .cyrus-stage.is-reel {
+    height: calc(100dvh - 12px);
+    width: calc(100vw - 12px);
+    margin: 6px;
+    border: 2.5px solid #ffffff;
+    border-radius: 18px;
+  }
+}

@@ -20,6 +20,7 @@ interface ConnectPanelProps {
   settings: AppSettings;
   notify: (message: string) => void;
   onSnapshot: (channels: ConnectChannel[], posts: ConnectPostsByChannel) => void;
+  onChannelAdded?: (channelId: string) => void;
   onAdded: () => void;
 }
 
@@ -33,7 +34,7 @@ const ROUTE_LABELS: Record<string, string> = {
   'telegram-public-fallback': 'آینهٔ چندمسیره LML-VPN',
 };
 
-export function ConnectPanel({ identity, settings, notify, onSnapshot, onAdded }: ConnectPanelProps) {
+export function ConnectPanel({ identity, settings, notify, onSnapshot, onChannelAdded, onAdded }: ConnectPanelProps) {
   const cloud = resolveCloud(settings).url;
   const [status, setStatus] = useState<ConnectStatus | null>(null);
   const [workerOutdated, setWorkerOutdated] = useState(false);
@@ -90,10 +91,12 @@ export function ConnectPanel({ identity, settings, notify, onSnapshot, onAdded }
     setBusy(true);
     setError('');
     try {
-      await connectAddChannel(cloud, identity, value);
+      const added = await connectAddChannel(cloud, identity, value);
+      const addedId = added?.channel?.id || `tg_${value.toLowerCase()}`;
+      onChannelAdded?.(addedId);
       setUsername('');
       await refresh();
-      notify(`کانال @${value} به ایران اضافه شد و در صفحهٔ گفتگوها قرار گرفت.`);
+      notify(`کانال @${value} فقط برای شما به ایران اضافه شد و در صفحهٔ گفتگوها قرار گرفت.`);
       onAdded();
     } catch (e) {
       setError((e as Error).message || 'افزودن کانال انجام نشد.');

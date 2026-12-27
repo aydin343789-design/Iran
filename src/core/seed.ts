@@ -18,8 +18,8 @@ export const OFFICIAL_PUBLIC_TITLE = 'کانال عمومی ایران';
 export const OFFICIAL_NEWS_TITLE = 'کانال رسمی ایران';
 const REBRAND_MIGRATION = 'v7-pasargad';
 const OFFICIAL_OWNER_PUBKEY = OWNER_PUBKEYS[0];
-const OFFICIAL_PUBLIC_ID = 'ch-pasargad-public';
-const OFFICIAL_NEWS_ID = 'ch-pasargad-official';
+export const OFFICIAL_PUBLIC_ID = 'ch-pasargad-public';
+export const OFFICIAL_NEWS_ID = 'ch-pasargad-official';
 /** Built-in channels that can never be deleted. */
 export const PROTECTED_CHAT_IDS = [OFFICIAL_PUBLIC_ID, OFFICIAL_NEWS_ID];
 
@@ -40,6 +40,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   meshForward: true,
   cloudUrl: 'https://pasargad-relay.aydin34378.workers.dev',
   botPlatform: 'telegram',
+  subscribedConnectChannels: [],
 };
 
 const CURRENT_MIGRATIONS = [
@@ -99,6 +100,7 @@ function createOfficialChannelBundle(
     channelPubKey: systemPubKey,
     ...(systemPrivKey ? { channelPrivKey: systemPrivKey } : {}),
     isOwner: identity.ed25519Public === OFFICIAL_OWNER_PUBKEY,
+    isSubscribed: identity.ed25519Public === OFFICIAL_OWNER_PUBKEY,
     pinned: true,
     channelRole: isPublic ? 'broadcast' : 'announcement',
     adminIds: [],
@@ -110,7 +112,7 @@ function createOfficialChannelBundle(
       notifySubscribers: true,
       publicDirectory: true,
     },
-    estimatedSubscribers: 1,
+    estimatedSubscribers: 0,
     unreadCount: 0,
     lastMessageAt: timestamp,
   };

@@ -38,6 +38,15 @@ import {
   MeshFloodRouter,
   nodeIdToUint32,
 } from './meshRouter';
+import { readCyrusEngagement } from './cyrus';
+import { mergeConnectSnapshot } from './connectChat';
+import { rankRelaysByRegionAndLatency } from './relayProbe';
+import {
+  signChannelSubscription,
+  signUsernameClaim,
+  verifyChannelSubscription,
+  verifyUsernameClaim,
+} from './usernameRegistry';
 import {
   getMissingChunkIndices,
   getTransferProgressPercent,
@@ -1181,6 +1190,124 @@ export function runAllSecurityTests(): SecurityTestResult[] {
         `اولین مسیر فایل حجیم: ${fileOrder[0]} ← سپس ${fileOrder[1]} (بلوتوث آخرین اولویت)`,
         `اولین مسیر کشف همتا: ${discoveryOrder[0]}`,
         `بهترین گره بعدی: ${best?.nodeId} (${best?.medium}) · مسیر جایگزین: ${alternates[0]?.nodeId}`,
+      ],
+    });
+  }
+
+  // Test 21: Signed Unique Username Claims & Channel Subscription Verification
+  {
+    const t0 = performance.now();
+    const alice = generateIdentity('آلیس');
+    const bob = generateIdentity('باب');
+    const claimA = signUsernameClaim(alice, '@Aydin.IR');
+    const claimOk = claimA.username === 'aydin.ir' && verifyUsernameClaim(claimA);
+    const spoofed = { ...claimA, ed25519Public: bob.ed25519Public };
+    const spoofRejected = !verifyUsernameClaim(spoofed);
+
+    const subOn = signChannelSubscription(alice, 'ch-pasargad-public', true, Date.now());
+    const subOff = signChannelSubscription(alice, 'ch-pasargad-public', false, Date.now() + 10);
+    const subOk = verifyChannelSubscription(subOn) && verifyChannelSubscription(subOff);
+    const subSpoofRejected = !verifyChannelSubscription({ ...subOn, active: false });
+
+    const passed = claimOk && spoofRejected && subOk && subSpoofRejected;
+    results.push({
+      id: 'username-and-chsub-crypto',
+      stage: 'مرحله ۱۹ · شناسه یکتا و اشتراک',
+      title: 'اعتبارسنجی رمزنگاری‌شدهٔ شناسه کاربری یکتا و اشتراک کانال',
+      description: 'امضای Ed25519 روی ثبت شناسه کاربری و رویداد اشتراک کانال، رد جعل امضا و تغییر وضعیت.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `نرمال‌سازی و تأیید امضای شناسه (@Aydin.IR -> aydin.ir): ${claimOk ? 'موفق' : 'خطا'}`,
+        `رد جعل شناسه توسط کلید عمومی دیگر: ${spoofRejected ? 'موفق' : 'خطا'}`,
+        `تأیید امضای اشتراک/لغو اشتراک و رد دستکاری: ${subOk && subSpoofRejected ? 'موفق' : 'خطا'}`,
+      ],
+    });
+  }
+
+  // Test 22: Iranstagram Real Follower/Following Deduplication
+  {
+    const t0 = performance.now();
+    const creator = generateIdentity('خالق');
+    const fan1 = generateIdentity('کاربر ۱');
+    const fan2 = generateIdentity('کاربر ۲');
+    const now = Date.now();
+    const eng = readCyrusEngagement([
+      { issuer: fan1.ed25519Public, meshId: 'm1', event: { type: 'follow', targetAuthor: creator.ed25519Public, active: true, createdAt: now } },
+      { issuer: fan1.ed25519Public, meshId: 'm2', event: { type: 'follow', targetAuthor: creator.ed25519Public, active: true, createdAt: now + 5 } },
+      { issuer: fan2.ed25519Public, meshId: 'm3', event: { type: 'follow', targetAuthor: creator.ed25519Public, active: true, createdAt: now + 6 } },
+      { issuer: fan2.ed25519Public, meshId: 'm4', event: { type: 'follow', targetAuthor: creator.ed25519Public, active: false, createdAt: now + 10 } },
+    ]);
+    const creatorFollowers = eng.followers.get(creator.ed25519Public)?.size || 0;
+    const fan1Following = eng.following.get(fan1.ed25519Public)?.size || 0;
+    const fan2Following = eng.following.get(fan2.ed25519Public)?.size || 0;
+    const passed = creatorFollowers === 1 && fan1Following === 1 && fan2Following === 0;
+    results.push({
+      id: 'iranstagram-follow-counts',
+      stage: 'مرحله ۲۰ · ایران‌ستاگرام',
+      title: 'شمارش واقعی و بدون تکرار دنبال‌کننده‌ها',
+      description: 'رویداد دنبال‌کردن تکراری دوبار شمرده نمی‌شود و لغو دنبال‌کردن بلافاصله تعداد را کاهش می‌دهد.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `دنبال‌کننده‌های خالق (انتظار: ۱): ${creatorFollowers}`,
+        `وضعیت کاربر ۲ پس از لغو دنبال: ${fan2Following === 0 ? 'موفق' : 'خطا'}`,
+      ],
+    });
+  }
+
+  // Test 23: Personal Telegram Channel Isolation & Regional Relay Ranking
+  {
+    const t0 = performance.now();
+    const baseState = {
+      version: 1 as const,
+      identity: null,
+      contacts: [],
+      chats: [],
+      messages: {},
+      seenEnvelopeIds: [],
+      simPeers: {},
+      relays: [],
+      transport: { online: true, nearbyEnabled: true, meshVolunteerEnabled: true, relayEnabled: true, internetPermissionGranted: false },
+      phoneBook: [],
+      settings: {
+        textSize: 14, wallpaper: 'pasargad' as const, readReceipts: true, typingIndicator: true,
+        notifications: true, notificationPreview: true, autoLockMinutes: 0, mediaAutoDownload: true,
+        nearbyDiscovery: true, relayAutoRetry: true, compactChats: false, archiveKeepMedia: true,
+        subscribedConnectChannels: ['tg_news_only'],
+      },
+      theme: 'light' as const,
+      passcodeEnabled: false,
+      rejectedCount: { tampered: 0, unknownSender: 0, replayed: 0 },
+    };
+    const merged = mergeConnectSnapshot(baseState, [
+      { id: 'tg_news_only', username: 'news_only', title: 'News', status: 'active', postCount: 0 },
+      { id: 'tg_other_user', username: 'other_user', title: 'Other User Channel', status: 'active', postCount: 0 },
+    ], {});
+    const isolatedOk = merged.chats.length === 1 && merged.chats[0].connectChannelId === 'tg_news_only';
+
+    const ranked = rankRelaysByRegionAndLatency([
+      { url: 'wss://us.test', latencyMs: 180, region: 'us' as const, enabled: true },
+      { url: 'wss://eu.test', latencyMs: 90, region: 'eu' as const, enabled: true },
+      { url: 'wss://asia.test', latencyMs: 120, region: 'asia' as const, enabled: true },
+    ], 'auto', {
+      'wss://us.test': { url: 'wss://us.test', latencyMs: 210, reachable: true, checkedAt: 1 },
+      'wss://eu.test': { url: 'wss://eu.test', latencyMs: 62, reachable: true, checkedAt: 1 },
+      'wss://asia.test': { url: 'wss://asia.test', latencyMs: null, reachable: false, checkedAt: 1 },
+    });
+    const rankOk = ranked[0].url === 'wss://eu.test' && ranked[2].url === 'wss://asia.test';
+
+    const passed = isolatedOk && rankOk;
+    results.push({
+      id: 'channel-isolation-and-relay-ranking',
+      stage: 'مرحله ۲۱ · ایزوله‌سازی و رله‌ها',
+      title: 'تفکیک شخصی کانال‌های تلگرام و رتبه‌بندی رله بر اساس پینگ',
+      description: 'کانال‌های اضافه شده توسط کاربران دیگر وارد صفحه چت نمی‌شوند و رله‌ها بدون GPS فقط بر اساس پینگ و منطقه دستی مرتب می‌شوند.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `ایزوله‌سازی کانال شخصی تلگرام: ${isolatedOk ? 'موفق' : 'خطا'}`,
+        `رتبه‌بندی بر اساس سریع‌ترین پینگ (اروپا ۶۲ms اول): ${rankOk ? 'موفق' : 'خطا'}`,
       ],
     });
   }

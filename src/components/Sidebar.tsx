@@ -122,6 +122,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
         return list.some((m) => m.text.toLowerCase().includes(q));
       })
       .sort((a, b) => {
+        const aOfficial = a.id === 'ch-pasargad-public' ? 0 : a.id === 'ch-pasargad-official' ? 1 : 2;
+        const bOfficial = b.id === 'ch-pasargad-public' ? 0 : b.id === 'ch-pasargad-official' ? 1 : 2;
+        if (aOfficial !== bOfficial) return aOfficial - bOfficial;
         if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
         return b.lastMessageAt - a.lastMessageAt;
       });

@@ -159,12 +159,44 @@ export function CyrusHome({ identity, library, records, mesh, netRef, relayLive,
   const pageStories = storiesByPage.get(activeAuthor) || [];
   const isSaved = (post: CyrusViewPost) => library.saved.includes(viewKey(post)) || library.saved.includes(post.id);
 
+  const isFollowingAuthor = (authorKey: string) => {
+    const signedSet = engagement.following.get(myKey);
+    if (signedSet) {
+      if (signedSet.has(authorKey)) return true;
+      // Check if an explicit unfollow event exists in records
+      const hasFollowEvent = records.some((r) => r.issuer === myKey && r.event.type === 'follow' && r.event.targetAuthor === authorKey);
+      if (hasFollowEvent) return false;
+    }
+    return library.following.includes(authorKey);
+  };
+
+  const followerCountOf = (authorKey: string) => {
+    const set = new Set(engagement.followers.get(authorKey) || []);
+    if (authorKey !== myKey) {
+      const hasSignedMine = records.some((r) => r.issuer === myKey && r.event.type === 'follow' && r.event.targetAuthor === authorKey);
+      if (!hasSignedMine && library.following.includes(authorKey)) set.add(myKey);
+    }
+    return set.size;
+  };
+
+  const followingCountOf = (authorKey: string) => {
+    const set = new Set(engagement.following.get(authorKey) || []);
+    if (authorKey === myKey) {
+      for (const f of library.following) {
+        const hasSigned = records.some((r) => r.issuer === myKey && r.event.type === 'follow' && r.event.targetAuthor === f);
+        if (!hasSigned) set.add(f);
+      }
+    }
+    return set.size;
+  };
+
   const reactions = (post: CyrusViewPost) => {
     const activity = engagement.likes.get(viewKey(post));
     const counts = [...(activity?.values() || [])].filter(Boolean).length;
     const legacy = activity?.get(myKey) === undefined && library.liked.includes(post.id);
     return { liked: activity?.get(myKey) ?? legacy, likeCount: counts + (legacy ? 1 : 0), saved: isSaved(post),
-      commentCount: engagement.comments.get(viewKey(post))?.length || 0, pendingLike: pendingLikes.has(viewKey(post)) };
+      commentCount: engagement.comments.get(viewKey(post))?.length || 0, pendingLike: pendingLikes.has(viewKey(post)),
+      isFollowing: !post.sample && post.author !== myKey ? isFollowingAuthor(post.author) : false };
   };
 
   useEffect(() => {
@@ -274,9 +306,22 @@ export function CyrusHome({ identity, library, records, mesh, netRef, relayLive,
     } catch { notify('حذف انتشار انجام نشد.'); }
   };
 
+  const toggleFollow = async (targetAuthor: string) => {
+    if (!targetAuthor || targetAuthor === myKey) return;
+    const nextActive = !isFollowingAuthor(targetAuthor);
+    onLibrary({ following: nextActive ? [...new Set([...library.following, targetAuthor])] : library.following.filter((id) => id !== targetAuthor) });
+    try {
+      await record({ type: 'follow', targetAuthor, active: nextActive, createdAt: timestamp() });
+      notify(nextActive ? 'این پیج دنبال شد.' : 'دنبال‌کردن لغو شد.');
+    } catch {
+      notify('به‌روزرسانی دنبال‌کردن انجام نشد.');
+    }
+  };
+
   const actions = {
     onLike: (post: CyrusViewPost) => { void react(post); }, onComments: setCommentsFor, onSave: save,
     onShare: (post: CyrusViewPost) => { void share(post); }, onAuthor: (post: CyrusViewPost) => showAuthor(post.author),
+    onFollow: (post: CyrusViewPost) => { void toggleFollow(post.author); },
     onDelete: (post: CyrusViewPost) => { void remove(post); }, onMesh: () => { setViewer(null); onMesh(); },
   };
 
@@ -315,11 +360,11 @@ export function CyrusHome({ identity, library, records, mesh, netRef, relayLive,
     <main className={`cyrus-page tg-scroll ${tab === 'reels' ? 'has-reels' : ''}`} ref={sectionRef} aria-labelledby="cyrus-title">
       <div className="cyrus-wrap" inert={Boolean(editor || viewer || commentsFor)}>
         <header className="cyrus-intro">
-          <div><div className="cyrus-eyebrow"><span /> رسانهٔ ایران</div><h1 id="cyrus-title">کورش بزرگ</h1><p>ریلزها، استوری‌ها و روایت‌های همهٔ کاربران، در یک فید.</p>
+          <div><div className="cyrus-eyebrow"><span /> رسانهٔ ایران</div><h1 id="cyrus-title">ایران‌ستاگرام</h1><p>ریلزها، استوری‌ها و روایت‌های همهٔ کاربران، در یک فید.</p>
             <span className={`cyrus-live ${relayLive ? 'is-live' : ''}`} role="status"><Globe2 size={13} /> {relayLive ? 'فید جهانی فعال — متصل به رله‌ها' : 'در حال اتصال به رله‌های عمومی…'}</span></div>
           <button type="button" className="pas-btn pas-btn-primary cyrus-publish" onClick={() => start('reel')}><Plus size={18} /> انتشار جدید</button>
         </header>
-        <nav className="cyrus-tabs" aria-label="بخش‌های کورش بزرگ">
+        <nav className="cyrus-tabs" aria-label="بخش‌های ایران‌ستاگرام">
           {tabs.map(({ id, label, icon: Icon }) => <button type="button" key={id} className={tab === id ? 'is-active' : ''} aria-pressed={tab === id} onClick={() => browse(id)}><Icon size={17} />{label}</button>)}
           <button type="button" className="cyrus-connect" onClick={onMesh}><Network size={15} />{connected ? `${toFaDigits(connected)} اتصال محلی` : 'اتصال به مش'}</button>
         </nav>
@@ -342,12 +387,17 @@ export function CyrusHome({ identity, library, records, mesh, netRef, relayLive,
             {tab === 'profile' && (profile ? <section className="cyrus-profile" aria-label="پروفایل پیج">
               <div className="cyrus-profile-avatar"><Avatar name={profile.name} color={pickAvatarColor(activeAuthor)} src={profile.avatar} size="xl" /></div>
               <div className="cyrus-profile-text"><span dir="ltr">@{profile.username}</span><h2>{profile.name}</h2>{profile.bio && <p dir="auto">{profile.bio}</p>}
-                <div className="cyrus-profile-counts"><span><b>{toFaDigits(pageReels.length)}</b> ریلز</span><span><b>{toFaDigits(pageStories.length)}</b> استوری فعال</span></div>
+                <div className="cyrus-profile-counts">
+                  <span><b>{toFaDigits(pageReels.length)}</b> ریلز</span>
+                  <span><b>{toFaDigits(followerCountOf(activeAuthor))}</b> دنبال‌کننده</span>
+                  <span><b>{toFaDigits(followingCountOf(activeAuthor))}</b> دنبال‌شونده</span>
+                  <span><b>{toFaDigits(pageStories.length)}</b> استوری فعال</span>
+                </div>
               </div>
               <div className="cyrus-profile-actions">
                 {activeAuthor === myKey ? <><button type="button" className="pas-btn" onClick={() => { setResume(null); setEditor('profile'); }}>ویرایش پیج</button><button type="button" className="pas-btn" onClick={() => start('story')}><Plus size={15} /> استوری</button></>
                   : <>
-                    <button type="button" className="pas-btn" onClick={() => onLibrary({ following: toggle(library.following, activeAuthor) })}>{library.following.includes(activeAuthor) ? 'دنبال می‌کنید' : 'دنبال کردن'}</button>
+                    <button type="button" className={`pas-btn ${isFollowingAuthor(activeAuthor) ? '' : 'pas-btn-primary'}`} onClick={() => { void toggleFollow(activeAuthor); }}>{isFollowingAuthor(activeAuthor) ? 'دنبال می‌کنید' : 'دنبال کردن'}</button>
                     {blockedSet.has(activeAuthor)
                       ? <button type="button" className="pas-btn cyrus-block-btn" onClick={() => { onBlock(activeAuthor, false); notify('رفع مسدودی انجام شد.'); }}><ShieldCheck size={15} /> رفع مسدودی</button>
                       : <button type="button" className="pas-btn cyrus-block-btn" onClick={() => { onBlock(activeAuthor, true); notify('این پیج روی دستگاه شما مسدود شد.'); }}><ShieldBan size={15} /> مسدود کردن</button>}
@@ -373,16 +423,16 @@ export function CyrusHome({ identity, library, records, mesh, netRef, relayLive,
             </section>}
           </div>
 
-          {tab === 'home' && <aside className="cyrus-account-aside" aria-label="حساب کورش بزرگ">
+          {tab === 'home' && <aside className="cyrus-account-aside" aria-label="حساب ایران‌ستاگرام">
             <div className="cyrus-account-heading"><Avatar name={myProfile.name} color={pickAvatarColor(myKey)} src={myProfile.avatar} size="md" /><div><strong>{myProfile.name}</strong><small dir={library.profile ? 'ltr' : 'rtl'}>{library.profile ? `@${myProfile.username}` : 'هنوز پیج نساخته‌اید'}</small></div></div>
             <button type="button" className="pas-btn" onClick={() => library.profile ? browse('profile') : setEditor('profile')}>{library.profile ? 'مشاهدهٔ پیج' : 'ساخت پیج'}</button>
             <div className="cyrus-account-divider" />
             <p>ریلزها برای همهٔ کاربران ایران از طریق رله‌های عمومی منتشر می‌شوند و هم‌زمان در شبکهٔ محلی هم پخش می‌شوند.</p>
-            {owner && <p className="cyrus-aside-owner"><ShieldCheck size={14} /> مدیریت کورش: شما مالک برنامه هستید.</p>}
+            {owner && <p className="cyrus-aside-owner"><ShieldCheck size={14} /> مدیریت ایران‌ستاگرام: شما مالک برنامه هستید.</p>}
             <button type="button" className="cyrus-aside-connect" onClick={onMesh}><Network size={16} /> {connected ? `${toFaDigits(connected)} دستگاه متصل` : 'اتصال به شبکهٔ محلی'}</button>
           </aside>}
         </div>
-        <footer className="cyrus-footer"><span>کورش بزرگ</span><span>فید جهانی ایران</span></footer>
+        <footer className="cyrus-footer"><span>ایران‌ستاگرام</span><span>فید جهانی ایران</span></footer>
       </div>
 
       {editor === 'profile' && <CyrusProfileEditor initial={library.profile} name={identity.displayName} onSave={persistProfile} onClose={() => { setEditor(null); setResume(null); }} />}
