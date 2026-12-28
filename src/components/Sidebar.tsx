@@ -15,14 +15,12 @@ import {
   Pin,
   Search,
   Smartphone,
-  Trash2,
   UserPlus,
   Users,
   VolumeX,
   X,
 } from 'lucide-react';
 import { formatChatListTimeFa, toFaDigits } from '../core/encoding';
-import { PROTECTED_CHAT_IDS } from '../core/seed';
 import { cleanTelegramText } from '../core/telegramFormat';
 import type { Chat, ChatFolder, ChatMessage, Contact, TransportConfig } from '../core/types';
 import { Avatar } from './Avatar';
@@ -76,7 +74,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [folder, setFolder] = useState<ChatFolder>('all');
   const [query, setQuery] = useState('');
   const [fabOpen, setFabOpen] = useState(false);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const fabRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -473,77 +470,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     ) : null}
                   </div>
                 </div>
-                {!PROTECTED_CHAT_IDS.includes(chat.id) && (
-                  confirmDeleteId === chat.id ? (
-                    <span
-                      className="shrink-0 flex items-center gap-1"
-                      onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                      }}
-                    >
-                      <span
-                        role="button"
-                        tabIndex={0}
-                        aria-label={`تأیید حذف ${chat.title}`}
-                        className="px-2 py-1 rounded-lg text-[10.5px] font-bold text-white cursor-pointer"
-                        style={{ backgroundColor: 'var(--tg-danger)' }}
-                        onClick={() => {
-                          setConfirmDeleteId(null);
-                          onDeleteChat(chat.id);
-                        }}
-                        onKeyDown={(event) => {
-                          if (event.key === 'Enter' || event.key === ' ') {
-                            event.preventDefault();
-                            setConfirmDeleteId(null);
-                            onDeleteChat(chat.id);
-                          }
-                        }}
-                      >
-                        حذف
-                      </span>
-                      <span
-                        role="button"
-                        tabIndex={0}
-                        aria-label="انصراف"
-                        className="px-1.5 py-1 rounded-lg text-[10.5px] cursor-pointer"
-                        style={{ backgroundColor: 'var(--tg-search-bg)', color: 'var(--tg-text-secondary)' }}
-                        onClick={() => setConfirmDeleteId(null)}
-                        onKeyDown={(event) => {
-                          if (event.key === 'Enter' || event.key === ' ') {
-                            event.preventDefault();
-                            setConfirmDeleteId(null);
-                          }
-                        }}
-                      >
-                        لغو
-                      </span>
-                    </span>
-                  ) : (
-                    <span
-                      role="button"
-                      tabIndex={0}
-                      aria-label={chat.kind === 'channel' || chat.kind === 'group' ? (chat.isOwner ? `حذف ${chat.title}` : `خروج از ${chat.title}`) : `حذف ${chat.title}`}
-                      title={chat.kind === 'channel' || chat.kind === 'group' ? (chat.isOwner ? 'حذف' : 'خارج شدن و حذف از لیست') : 'حذف چت'}
-                      className="shrink-0 p-1.5 rounded-lg opacity-65 md:opacity-0 md:group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
-                      style={{ color: active ? '#ffd0d0' : 'var(--tg-danger)' }}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        setConfirmDeleteId(chat.id);
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === 'Enter' || event.key === ' ') {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          setConfirmDeleteId(chat.id);
-                        }
-                      }}
-                    >
-                      <Trash2 size={15} />
-                    </span>
-                  )
-                )}
               </button>
             );
           })

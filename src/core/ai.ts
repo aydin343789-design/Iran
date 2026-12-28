@@ -90,7 +90,7 @@ export function aiMessage(text: string, outgoing: boolean, prefix = outgoing ? '
 }
 
 export function ensureAiChat(state: GerehAppState): GerehAppState {
-  if (state.removedChatIds?.includes(AI_CHAT_ID) || state.chats.some((c) => c.id === AI_CHAT_ID)) return state;
+  if (state.chats.some((c) => c.id === AI_CHAT_ID)) return state;
   const chat: Chat = {
     id: AI_CHAT_ID,
     kind: 'direct',

@@ -20,8 +20,20 @@ const REBRAND_MIGRATION = 'v7-pasargad';
 const OFFICIAL_OWNER_PUBKEY = OWNER_PUBKEYS[0];
 export const OFFICIAL_PUBLIC_ID = 'ch-pasargad-public';
 export const OFFICIAL_NEWS_ID = 'ch-pasargad-official';
-/** Built-in channels that can never be deleted. */
-export const PROTECTED_CHAT_IDS = [OFFICIAL_PUBLIC_ID, OFFICIAL_NEWS_ID];
+/** Built-in channels and app tool chats (AI Assistant & bots) that can never be deleted. */
+export const PROTECTED_CHAT_IDS = [
+  OFFICIAL_PUBLIC_ID,
+  OFFICIAL_NEWS_ID,
+  'ai-assistant',
+  'bot-telegram',
+  'bot-rubika',
+  'bot-bale',
+];
+
+export function isProtectedChat(chat: Pick<Chat, 'id' | 'botPlatform'> | null | undefined): boolean {
+  if (!chat) return false;
+  return PROTECTED_CHAT_IDS.includes(chat.id) || Boolean(chat.botPlatform);
+}
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   textSize: 14,

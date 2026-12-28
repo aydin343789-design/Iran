@@ -24,6 +24,7 @@ import {
   encodeGroupInvite,
 } from '../core/crypto';
 import { toFaDigits } from '../core/encoding';
+import { isProtectedChat } from '../core/seed';
 import { buildCompactWebLink, makeShortCode } from '../core/shortLinks';
 import type {
   ChannelSettings,
@@ -450,8 +451,8 @@ export const ChatInfoDrawer: React.FC<ChatInfoDrawerProps> = ({
           </div>
         )}
 
-        {/* Direct chat without a linked contact record (e.g. bot/system/unlinked DM) */}
-        {chat.kind === 'direct' && (!contact || !onDeleteContact) && (
+        {/* Direct chat without a linked contact record (excluding protected tools like AI & bots) */}
+        {chat.kind === 'direct' && (!contact || !onDeleteContact) && !isProtectedChat(chat) && (
           <div
             className="p-3 rounded-2xl border text-[11px]"
             style={{ borderColor: 'var(--tg-danger-soft)', backgroundColor: 'var(--tg-danger-soft)' }}
@@ -937,7 +938,7 @@ export const ChatInfoDrawer: React.FC<ChatInfoDrawerProps> = ({
             )}
 
             {/* Delete / Leave (protected official channels cannot be deleted) */}
-            {chat.id !== 'ch-pasargad-public' && chat.id !== 'ch-pasargad-official' && (
+            {!isProtectedChat(chat) && (
               <div
                 className="p-3 rounded-2xl border text-[11px]"
                 style={{ borderColor: 'var(--tg-danger-soft)', backgroundColor: 'var(--tg-danger-soft)' }}

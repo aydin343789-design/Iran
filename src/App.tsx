@@ -55,7 +55,7 @@ import { LanMesh, signMeshReceipt, verifyMeshReceipt, type MeshSnapshot } from '
 import { openAsset } from './core/largeMedia';
 import { makeMeshItem, type MeshItem, MESH_LIFETIME, MeshStorage } from './core/meshStorage';
 import { PublicMqttRelay, type RelayConnectionSnapshot } from './core/mqttRelay';
-import { buildInitialState, PROTECTED_CHAT_IDS, upgradeStateIfNeeded } from './core/seed';
+import { buildInitialState, isProtectedChat, PROTECTED_CHAT_IDS, upgradeStateIfNeeded } from './core/seed';
 import {
   buildCompactWebLink,
   buildShortWebLink,
@@ -3314,12 +3314,12 @@ export function App() {
   }, [notify]);
 
   const handleDeleteChat = useCallback((cid: string) => {
-    if (PROTECTED_CHAT_IDS.includes(cid)) {
-      notify('این کانال رسمی قابل حذف نیست؛ فقط می‌توانید اشتراک آن را لغو کنید.');
-      return;
-    }
     const cur = stateRef.current;
     const target = cur?.chats.find((c) => c.id === cid);
+    if (PROTECTED_CHAT_IDS.includes(cid) || isProtectedChat(target)) {
+      notify('کانال‌های رسمی ایران، دستیار هوشمند و چت ربات‌ها ابزارهای اصلی برنامه هستند و قابل حذف نیستند.');
+      return;
+    }
     if (target && target.kind === 'channel' && !target.isOwner && !target.connectChannelId && target.isSubscribed !== false && cur?.identity) {
       const channelId = target.channelId || target.id;
       const myPub = cur.identity.ed25519Public;

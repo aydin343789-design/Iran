@@ -34,7 +34,7 @@ import {
   X,
 } from 'lucide-react';
 import { computeDataUrlHash, computeSafetyEmojis } from '../core/crypto';
-import { PROTECTED_CHAT_IDS } from '../core/seed';
+import { isProtectedChat } from '../core/seed';
 import { useBackLayer } from '../core/backStack';
 import { startDownload } from '../core/downloads';
 import { LIKE } from '../core/reactions';
@@ -787,7 +787,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   <Trash2 size={16} />
                   پاکسازی تاریخچه محلی
                 </button>
-                {onDeleteChat && !PROTECTED_CHAT_IDS.includes(chat.id) && (
+                {onDeleteChat && !isProtectedChat(chat) && (
                   <button
                     type="button"
                     onClick={() => {
