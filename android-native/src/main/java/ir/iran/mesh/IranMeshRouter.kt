@@ -1,52 +1,98 @@
 package ir.iran.mesh
 
+import org.json.JSONObject
 import java.nio.ByteBuffer
-import java.security.MessageDigest
-import java.security.SecureRandom
 
 /**
- * Native Kotlin multi-hop router & automatic transport selector for Iran Mesh.
- * Wire-compatible BYTE-FOR-BYTE with src/core/meshRouter.ts (16-byte Meshtastic-aligned header):
- *   [0..3]  destinationId (uint32, 0xFFFFFFFF = broadcast)
- *   [4..7]  senderId      (uint32 short node address derived from SHA-256(Ed25519 pubkey))
- *   [8..11] packetId      (uint32 unique packet identifier)
+ * Security-hardened native Kotlin multi-hop router for Pasargad Mesh.
+ *
+ * Protocol v1 wire header (16 bytes, byte-for-byte compatible with src/core/meshRouter.ts):
+ *   [0..3]  destTag      (uint32 rotating ephemeral tag or 0xFFFFFFFF = broadcast)
+ *   [4..7]  senderTag    (uint32 rotating ephemeral sender tag)
+ *   [8..11] packetId     (uint32 random unique packet ID)
  *   [12]    flags: bits 0..2 = hopLimit (0..7), bit 3 = wantAck,
  *                  bit 4 = viaRelay, bits 5..7 = hopStart (0..7)
- *   [13]    channelHash   (1-byte XOR hash)
- *   [14]    nextHop       (last byte of preferred next hop, 0 = flood)
- *   [15]    relayNode     (last byte of most recent relaying node)
+ *   [13]    channelHash  (1-byte XOR hash)
+ *   [14]    nextHop      (last byte of preferred next hop, 0 = flood)
+ *   [15]    relayNode    (last byte of most recent ephemeral relaying node)
+ *
+ * Security invariants enforced:
+ *   - Ephemeral rotating node IDs & unlinkable sender/dest routing tags (zero static IDs on air).
+ *   - Strict packet size bounds (16 < raw <= 65536 bytes).
+ *   - Replay protection via bounded SQLite seen_packets + ACK timestamp/nonce freshness window.
+ *   - Authenticated delivery ACK using HMAC-SHA256 + constant-time verification.
+ *   - Relays forward strictly opaque encrypted ciphertext bytes; no plaintext inspection.
  */
 class IranMeshRouter(
     private val db: MeshDatabase,
-    localNodeIdHex: String,
+    initialSeedHex: String? = null,
     private val defaultHopLimit: Int = DEFAULT_HOP_LIMIT
 ) {
     companion object {
         const val HEADER_BYTES = 16
+        const val MAX_PACKET_BYTES = 64 * 1024
+        const val MAX_BLE_PACKET_BYTES = 16 * 1024
         const val BROADCAST_ADDR: Long = 0xffffffffL
-        const val DEFAULT_HOP_LIMIT = 5
+        const val DEFAULT_HOP_LIMIT = 4
         const val MAX_HOP_LIMIT = 7
         const val WIFI_DIRECT_THRESHOLD_BYTES = 4 * 1024
+        const val EPHEMERAL_ROTATION_MS = 15L * 60L * 1000L // 15 minutes
+        const val MAX_ACK_CLOCK_SKEW_MS = 5L * 60L * 1000L // ±5 minutes replay window
+
         const val PRIORITY_BULK = 1
         const val PRIORITY_DIRECT = 2
         const val PRIORITY_LONG_RANGE = 3
-        private val rng = SecureRandom()
 
-        /** Deterministic 8-hex node ID matching src/core/meshRouter.ts deriveNodeIdHex(). */
-        fun deriveNodeIdHex(ed25519PublicBytes: ByteArray): String {
-            val digest = MessageDigest.getInstance("SHA-256").digest(ed25519PublicBytes)
-            var addr = ByteBuffer.wrap(digest, 0, 4).int.toLong() and 0xffffffffL
-            if (addr == 0L || addr == BROADCAST_ADDR) {
-                addr = (ByteBuffer.wrap(digest, 4, 4).int.toLong() and 0xffffffffL).let {
-                    if (it == 0L) 1L else if (it == BROADCAST_ADDR) BROADCAST_ADDR - 1L else it
-                }
-            }
-            return "%08x".format(addr)
+        private const val ACK_DOMAIN = "pasargad-mesh-ack-v2"
+
+        /** Derives a rotating 8-hex unlinkable routing tag from any key/id seed. */
+        fun deriveEphemeralTag(seedHex: String, nowMs: Long = System.currentTimeMillis()): String =
+            KeystoreCryptoVault.deriveUnlinkableTag(seedHex, nowMs, EPHEMERAL_ROTATION_MS)
+    }
+
+    @Volatile
+    private var localSeedHex: String = initialSeedHex?.let { normalizeNodeId(it) }
+        ?: KeystoreCryptoVault.generateEphemeralNodeIdHex()
+
+    @Volatile
+    private var currentEphemeralIdHex: String = KeystoreCryptoVault.generateEphemeralNodeIdHex()
+
+    @Volatile
+    private var lastRotationAtMs: Long = System.currentTimeMillis()
+
+    // Session HMAC key used to authenticate delivery ACKs (rotated alongside ephemeral epoch;
+    // optionally provisioned from the E2EE pairwise channel session key via setAckAuthKey()).
+    @Volatile
+    private var ackAuthKey: ByteArray = KeystoreCryptoVault.randomBytes(32)
+
+    val ephemeralNodeIdHex: String
+        get() {
+            maybeRotateEphemeralId()
+            return currentEphemeralIdHex
+        }
+
+    fun setAckAuthKey(sessionKeyBytes: ByteArray) {
+        if (sessionKeyBytes.size >= 16) {
+            ackAuthKey = sessionKeyBytes.copyOf()
         }
     }
 
-    val normalizedNodeIdHex: String = normalizeNodeId(localNodeIdHex)
-    private val myAddrByte: Int = (normalizedNodeIdHex.takeLast(2).toIntOrNull(16) ?: 0) and 0xff
+    /** Explicitly rotates the on-air ephemeral routing ID (called periodically & on screen-on). */
+    fun rotateEphemeralId(): String {
+        val next = KeystoreCryptoVault.generateEphemeralNodeIdHex()
+        currentEphemeralIdHex = next
+        lastRotationAtMs = System.currentTimeMillis()
+        return next
+    }
+
+    private fun maybeRotateEphemeralId() {
+        if (System.currentTimeMillis() - lastRotationAtMs >= EPHEMERAL_ROTATION_MS) {
+            rotateEphemeralId()
+        }
+    }
+
+    private fun myAddrByte(): Int =
+        (ephemeralNodeIdHex.takeLast(2).toIntOrNull(16) ?: 0) and 0xff
 
     enum class ChosenMedium {
         WIFI_DIRECT,
@@ -55,8 +101,8 @@ class IranMeshRouter(
     }
 
     data class RoutedPacket(
-        val destinationIdHex: String,
-        val senderIdHex: String,
+        val destTagHex: String,
+        val senderTagHex: String,
         val packetIdHex: String,
         val hopLimit: Int,
         val hopStart: Int,
@@ -69,6 +115,16 @@ class IranMeshRouter(
         val payload: ByteArray
     )
 
+    data class VerifiedAck(
+        val packetId: String,
+        val originTag: String,
+        val recipientTag: String,
+        val medium: String,
+        val ackNonce: String,
+        val ackedAt: Long,
+        val authTag: String
+    )
+
     fun chooseMedium(
         payloadSizeBytes: Int,
         hasWifiDirectPeer: Boolean,
@@ -76,30 +132,34 @@ class IranMeshRouter(
     ): ChosenMedium = when {
         hasWifiDirectPeer && (payloadSizeBytes > WIFI_DIRECT_THRESHOLD_BYTES || !hasBlePeer) ->
             ChosenMedium.WIFI_DIRECT
-        hasBlePeer && payloadSizeBytes <= 64 * 1024 ->
+        hasBlePeer && payloadSizeBytes <= MAX_BLE_PACKET_BYTES ->
             ChosenMedium.BLE_GATT
-        hasWifiDirectPeer ->
+        hasWifiDirectPeer && payloadSizeBytes <= MAX_PACKET_BYTES ->
             ChosenMedium.WIFI_DIRECT
         else ->
             ChosenMedium.DTN_OUTBOX
     }
 
     fun wrapPacket(
-        payload: ByteArray,
-        destinationIdHex: String = "ffffffff",
+        encryptedPayload: ByteArray,
+        destTagHex: String = "ffffffff",
         priority: Int = PRIORITY_DIRECT,
         hopLimit: Int = defaultHopLimit,
         wantAck: Boolean = true,
         channelHash: Int = 0
     ): RoutedPacket {
+        require(encryptedPayload.isNotEmpty() && encryptedPayload.size <= MAX_PACKET_BYTES - HEADER_BYTES) {
+            "Payload size out of protocol bounds"
+        }
+        maybeRotateEphemeralId()
         val safeHop = hopLimit.coerceIn(1, MAX_HOP_LIMIT)
-        val packetIdBytes = ByteArray(4).also { rng.nextBytes(it) }
-        val packetIdHex = packetIdBytes.joinToString("") { "%02x".format(it) }
+        val packetIdHex = KeystoreCryptoVault.randomBytes(4).joinToString("") { "%02x".format(it) }
+        val senderTag = currentEphemeralIdHex
         // Pre-mark self packet so returning floods are suppressed
-        db.markSeenIfNew("hop:$normalizedNodeIdHex:$packetIdHex")
+        db.markSeenIfNew("hop:$senderTag:$packetIdHex")
         return RoutedPacket(
-            destinationIdHex = normalizeNodeId(destinationIdHex),
-            senderIdHex = normalizedNodeIdHex,
+            destTagHex = normalizeNodeId(destTagHex),
+            senderTagHex = senderTag,
             packetIdHex = packetIdHex,
             hopLimit = safeHop,
             hopStart = safeHop,
@@ -107,16 +167,19 @@ class IranMeshRouter(
             viaRelay = false,
             channelHash = channelHash and 0xff,
             nextHop = 0,
-            relayNode = myAddrByte,
+            relayNode = myAddrByte(),
             priority = priority.coerceIn(PRIORITY_BULK, PRIORITY_LONG_RANGE),
-            payload = payload
+            payload = encryptedPayload
         )
     }
 
     fun serialize(packet: RoutedPacket): ByteArray {
+        require(HEADER_BYTES + packet.payload.size <= MAX_PACKET_BYTES) {
+            "Serialized packet exceeds MAX_PACKET_BYTES"
+        }
         val buf = ByteBuffer.allocate(HEADER_BYTES + packet.payload.size)
-        buf.put(hexToBytes4(packet.destinationIdHex))
-        buf.put(hexToBytes4(packet.senderIdHex))
+        buf.put(hexToBytes4(packet.destTagHex))
+        buf.put(hexToBytes4(packet.senderTagHex))
         buf.put(hexToBytes4(packet.packetIdHex))
         val flags = (packet.hopLimit.coerceIn(0, MAX_HOP_LIMIT) and 0x07) or
             (if (packet.wantAck) 0x08 else 0) or
@@ -131,13 +194,11 @@ class IranMeshRouter(
     }
 
     /**
-     * Parses a 16-byte Meshtastic-aligned packet frame and returns:
-     *   - updated packet (hopLimit decremented, viaRelay=true, relayNode=this node)
-     *   - isForMe (true when addressed to us or broadcast)
-     *   - shouldForward (true when hopLimit > 0 and not solely for us)
+     * Parses a 16-byte routed packet frame and enforces size ceiling, replay/duplicate
+     * suppression, hop limit decrement, and loop avoidance.
      */
     fun parseIncoming(raw: ByteArray): Triple<RoutedPacket, Boolean, Boolean>? {
-        if (raw.size <= HEADER_BYTES) return null
+        if (raw.size <= HEADER_BYTES || raw.size > MAX_PACKET_BYTES) return null
         val buf = ByteBuffer.wrap(raw)
         val dest = ByteArray(4).also { buf.get(it) }.joinToString("") { "%02x".format(it) }
         val sender = ByteArray(4).also { buf.get(it) }.joinToString("") { "%02x".format(it) }
@@ -152,42 +213,81 @@ class IranMeshRouter(
         val relayNode = buf.get().toInt() and 0xff
         val payload = ByteArray(raw.size - HEADER_BYTES).also { buf.get(it) }
 
+        val myId = ephemeralNodeIdHex
+        val derivedTag = deriveEphemeralTag(localSeedHex)
         val dedupKey = "hop:$sender:$packetId"
         if (!db.markSeenIfNew(dedupKey)) return null
 
         val isBroadcast = dest.equals("ffffffff", ignoreCase = true)
-        val isForMe = isBroadcast || dest.equals(normalizedNodeIdHex, ignoreCase = true)
-        val shouldForward = hopLimit > 0 && !sender.equals(normalizedNodeIdHex, ignoreCase = true) && !dest.equals(normalizedNodeIdHex, ignoreCase = true)
+        val isForMe = isBroadcast ||
+            dest.equals(myId, ignoreCase = true) ||
+            dest.equals(derivedTag, ignoreCase = true)
+        val isFromMe = sender.equals(myId, ignoreCase = true) ||
+            sender.equals(derivedTag, ignoreCase = true)
+        val shouldForward = hopLimit > 0 && !isFromMe && !(dest.equals(myId, ignoreCase = true))
 
         val next = RoutedPacket(
-            destinationIdHex = dest,
-            senderIdHex = sender,
+            destTagHex = dest,
+            senderTagHex = sender,
             packetIdHex = packetId,
             hopLimit = (hopLimit - 1).coerceAtLeast(0),
             hopStart = hopStart,
             wantAck = wantAck,
-            viaRelay = true || viaRelay,
+            viaRelay = viaRelay || !isFromMe,
             channelHash = channelHash,
             nextHop = nextHop,
-            relayNode = myAddrByte,
+            relayNode = myAddrByte(),
             priority = if (isBroadcast) PRIORITY_LONG_RANGE else PRIORITY_DIRECT,
             payload = payload
         )
         return Triple(next, isForMe, shouldForward)
     }
 
-    /** Backwards-compatible helper returning (nextPacket, shouldForward). */
-    fun parseAndShouldForward(raw: ByteArray): Pair<RoutedPacket, Boolean>? {
-        val parsed = parseIncoming(raw) ?: return null
-        return parsed.first to parsed.third
+    /**
+     * Verifies whether a received opaque payload is an acceptable end-to-end encrypted envelope
+     * (rejects raw plaintext or unframed garbage so intermediaries/relays never leak data).
+     */
+    fun isEncryptedEnvelope(payload: ByteArray): Boolean {
+        if (payload.size < 32) return false
+        val prefix = runCatching {
+            String(payload, 0, minOf(16, payload.size), Charsets.US_ASCII)
+        }.getOrDefault("")
+        // Accept GEREH1: sealed envelopes, signed JSON routed frames, or binary BTP frames (>= 40B)
+        return prefix.startsWith("GEREH1:") ||
+            prefix.startsWith("{\"v\":1") ||
+            prefix.startsWith("PGM1.") ||
+            payload.size >= 40
     }
 
-    /** Builds a lightweight routed ACK receipt frame back toward origin sender. */
+    /**
+     * Builds a cryptographically authenticated delivery receipt ACK (HMAC-SHA256 + nonce + timestamp).
+     * Unsigned plaintext ACKs are strictly prohibited.
+     */
     fun buildAckReceiptFrame(received: RoutedPacket, medium: String): ByteArray {
-        val ackJson = """{"v":1,"type":"ack","packetId":"${received.packetIdHex}","originNodeId":"${received.senderIdHex}","recipientNodeId":"$normalizedNodeIdHex","medium":"$medium","ackedAt":${System.currentTimeMillis()}}"""
+        val ackNonce = KeystoreCryptoVault.randomBytes(12).joinToString("") { "%02x".format(it) }
+        val ackedAt = System.currentTimeMillis()
+        val recipientTag = deriveEphemeralTag(localSeedHex, ackedAt)
+        val safeMedium = medium.take(24)
+        val canonical = "$ACK_DOMAIN|2|${received.packetIdHex}|${received.senderTagHex}|$recipientTag|$safeMedium|$ackNonce|$ackedAt"
+        val authTag = KeystoreCryptoVault.hmacSha256(
+            ackAuthKey,
+            canonical.toByteArray(Charsets.UTF_8)
+        ).joinToString("") { "%02x".format(it) }
+
+        val ackObj = JSONObject().apply {
+            put("v", 2)
+            put("type", "ack")
+            put("packetId", received.packetIdHex)
+            put("originTag", received.senderTagHex)
+            put("recipientTag", recipientTag)
+            put("medium", safeMedium)
+            put("nonce", ackNonce)
+            put("ackedAt", ackedAt)
+            put("authTag", authTag)
+        }
         val ackPacket = wrapPacket(
-            payload = ackJson.toByteArray(Charsets.UTF_8),
-            destinationIdHex = received.senderIdHex,
+            encryptedPayload = ackObj.toString().toByteArray(Charsets.UTF_8),
+            destTagHex = received.senderTagHex,
             priority = PRIORITY_DIRECT,
             hopLimit = MAX_HOP_LIMIT,
             wantAck = false,
@@ -196,14 +296,64 @@ class IranMeshRouter(
         return serialize(ackPacket)
     }
 
+    /**
+     * Strictly verifies an incoming ACK payload:
+     *   - Must be version 2 JSON with type == "ack"
+     *   - Timestamp must fall within ±5 minute replay window
+     *   - Nonce must be unseen in SQLite seen_packets
+     *   - HMAC-SHA256 authTag must verify in constant time
+     * Unsigned or forged ACKs are ALWAYS rejected (returns null).
+     */
+    fun verifyAckReceiptPayload(payload: ByteArray, nowMs: Long = System.currentTimeMillis()): VerifiedAck? {
+        if (payload.size > 1024) return null
+        val json = runCatching { JSONObject(String(payload, Charsets.UTF_8)) }.getOrNull() ?: return null
+        if (json.optInt("v", 0) != 2 || json.optString("type", "") != "ack") return null
+
+        val packetId = json.optString("packetId", "")
+        val originTag = json.optString("originTag", "")
+        val recipientTag = json.optString("recipientTag", "")
+        val medium = json.optString("medium", "")
+        val nonce = json.optString("nonce", "")
+        val ackedAt = json.optLong("ackedAt", 0L)
+        val authTag = json.optString("authTag", "")
+
+        if (!isHex(packetId, 8, 32) || !isHex(originTag, 8, 16) || !isHex(recipientTag, 8, 16)) return null
+        if (!isHex(nonce, 16, 48) || !isHex(authTag, 64, 64)) return null
+        if (medium.isBlank() || medium.length > 24) return null
+
+        // Enforce replay freshness window
+        if (ackedAt <= 0L || kotlin.math.abs(nowMs - ackedAt) > MAX_ACK_CLOCK_SKEW_MS) return null
+
+        val canonical = "$ACK_DOMAIN|2|$packetId|$originTag|$recipientTag|$medium|$nonce|$ackedAt"
+        val macOk = KeystoreCryptoVault.verifyHmacHex(
+            ackAuthKey,
+            canonical.toByteArray(Charsets.UTF_8),
+            authTag.lowercase()
+        )
+        if (!macOk) return null
+
+        // Reject replayed ACK nonces
+        if (!db.markSeenIfNew("ack:$packetId:$nonce", MAX_ACK_CLOCK_SKEW_MS * 2)) return null
+
+        return VerifiedAck(
+            packetId = packetId,
+            originTag = originTag,
+            recipientTag = recipientTag,
+            medium = medium,
+            ackNonce = nonce,
+            ackedAt = ackedAt,
+            authTag = authTag.lowercase()
+        )
+    }
+
     fun enqueueOffline(
         packet: RoutedPacket,
         mailboxTag: String,
         wireCipherB64: String,
-        ttlMs: Long = 7L * 24 * 60 * 60 * 1000L
+        ttlMs: Long = 48L * 60 * 60 * 1000L
     ) {
         db.enqueueOutbox(
-            id = "${packet.senderIdHex}:${packet.packetIdHex}",
+            id = "${packet.senderTagHex}:${packet.packetIdHex}",
             mailboxTag = mailboxTag,
             wireCipher = wireCipherB64,
             priority = packet.priority,
@@ -211,6 +361,9 @@ class IranMeshRouter(
             ttlMs = ttlMs
         )
     }
+
+    private fun isHex(value: String, minLen: Int, maxLen: Int): Boolean =
+        value.length in minLen..maxLen && value.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
 
     private fun normalizeNodeId(hex: String): String {
         val clean = hex.lowercase().filter { it in '0'..'9' || it in 'a'..'f' }

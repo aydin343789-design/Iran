@@ -31,8 +31,10 @@ import {
 import {
   computeChannelHash,
   createDeliveryReceipt,
+  createEphemeralNodeId,
   createRoutedFrame,
   decodeMeshHeader,
+  deriveEphemeralRoutingTag,
   deriveNodeIdHex,
   encodeMeshHeader,
   evaluateRoutedHop,
@@ -1184,10 +1186,11 @@ export function runAllSecurityTests(): SecurityTestResult[] {
     const discoveryOrder = rankRoutesForProfile('discovery', allAvailable);
 
     const router = new MeshFloodRouter('aabbccdd');
-    router.updateNodeMetrics('11111111', 'ble-gatt', { rssiDbm: -88, hopDistance: 2, stabilityScore: 55 });
-    router.updateNodeMetrics('22222222', 'wifi-direct', { rssiDbm: -50, hopDistance: 1, stabilityScore: 95 });
+    router.updateNodeMetrics('11111111', 'ble-gatt', { hopDistance: 2, stabilityScore: 55 });
+    router.updateNodeMetrics('22222222', 'wifi-direct', { hopDistance: 1, stabilityScore: 95 });
     const best = router.selectBestNextHop();
     const alternates = router.selectAlternateRoutes('wifi-direct');
+    const noRssiLogged = !('rssiDbm' in (best || {}));
 
     const passed =
       fileOrder[0] === 'wifi-direct' &&
@@ -1195,19 +1198,20 @@ export function runAllSecurityTests(): SecurityTestResult[] {
       fileOrder[fileOrder.length - 1] === 'bluetooth' &&
       discoveryOrder[0] === 'bluetooth' &&
       best?.nodeId === '22222222' &&
-      alternates.some((n) => n.nodeId === '11111111');
+      alternates.some((n) => n.nodeId === '11111111') &&
+      noRssiLogged;
 
     results.push({
       id: 'hybrid-route-scoring',
       stage: 'مرحله ۱۸ · انتخاب هوشمند مسیر',
-      title: 'انتخاب خودکار بهترین مسیر ترکیبی و امتیازدهی کیفیت لینک',
-      description: 'اولویت BLE برای کشف دستگاه، Wi-Fi Direct برای فایل حجیم و انتخاب بهترین گره بعدی بر اساس RSSI، فاصله جهش و پایداری.',
+      title: 'انتخاب خودکار بهترین مسیر ترکیبی بدون ثبت RSSI',
+      description: 'اولویت BLE برای کشف دستگاه، Wi-Fi Direct برای فایل حجیم و امتیازدهی گره بعدی بر اساس فاصله جهش و پایداری (بدون ثبت RSSI هر دستگاه).',
       passed,
       durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
       details: [
         `اولین مسیر فایل حجیم: ${fileOrder[0]} ← سپس ${fileOrder[1]} (بلوتوث آخرین اولویت)`,
         `اولین مسیر کشف همتا: ${discoveryOrder[0]}`,
-        `بهترین گره بعدی: ${best?.nodeId} (${best?.medium}) · مسیر جایگزین: ${alternates[0]?.nodeId}`,
+        `بهترین گره بعدی: ${best?.nodeId} (${best?.medium}) · حذف RSSI: ${noRssiLogged ? 'تأیید شد' : 'خطا'}`,
       ],
     });
   }
@@ -1568,6 +1572,65 @@ export function runAllSecurityTests(): SecurityTestResult[] {
       details: [
         `طول پس از پدینگ: پیام کوتاه=${paddedShort.length}B · پیام متوسط=${paddedMed.length}B`,
         `بازیابی دقیق متن و رد طول نامعتبر: ${rejectedBad ? 'موفق' : 'ناموفق'}`,
+      ],
+    });
+  }
+
+  // Test 28: Rotating Ephemeral IDs, Unlinkable Epoch Tags & ACK Replay Protection
+  {
+    const t0 = performance.now();
+    const eph1 = createEphemeralNodeId();
+    const eph2 = createEphemeralNodeId();
+    const tagEpoch1 = deriveEphemeralRoutingTag('abcdef01', 1_700_000_000_000);
+    const tagEpoch2 = deriveEphemeralRoutingTag('abcdef01', 1_700_000_000_000 + 20 * 60 * 1000);
+
+    const a = generateIdentity('A');
+    const c = generateIdentity('C');
+    const nodeA = deriveNodeIdHex(a.ed25519Public);
+    const nodeC = deriveNodeIdHex(c.ed25519Public);
+    const now = Date.now();
+    const frame = createRoutedFrame({
+      sourceNodeId: nodeA,
+      targetNodeId: nodeC,
+      senderEd25519Public: a.ed25519Public,
+      senderEd25519Private: a.ed25519Private,
+      opaquePayload: utf8ToBytes('GEREH1:opaque-ciphertext-payload'),
+      originMedium: 'ble-gatt',
+      now,
+    });
+    const ack = createDeliveryReceipt({
+      frame,
+      recipientNodeId: nodeC,
+      recipientEd25519Public: c.ed25519Public,
+      recipientEd25519Private: c.ed25519Private,
+      hopsTaken: 2,
+      medium: 'wifi-direct',
+      now,
+    });
+    const seenAckNonces = new Set<string>();
+    const firstAck = verifyDeliveryReceipt(ack, nodeA, nodeC, { seenAckNonces, now });
+    const replayedAck = verifyDeliveryReceipt(ack, nodeA, nodeC, { seenAckNonces, now });
+    const staleAck = verifyDeliveryReceipt(ack, nodeA, nodeC, { now: now + 10 * 60 * 1000 });
+
+    const passed =
+      eph1 !== eph2 &&
+      tagEpoch1 !== tagEpoch2 &&
+      tagEpoch1 !== 'abcdef01' &&
+      firstAck.ok &&
+      !replayedAck.ok && replayedAck.reason === 'ACK_REPLAYED' &&
+      !staleAck.ok && staleAck.reason === 'ACK_TIMESTAMP_OUT_OF_WINDOW';
+
+    results.push({
+      id: 'ephemeral-ids-and-ack-replay',
+      stage: 'مرحله ۲۶ · سخت‌سازی امنیتی مش',
+      title: 'شناسه‌های موقت چرخشی، برچسب غیرقابل‌ردیابی و ضد Replay در ACK',
+      description: 'بررسی تولید شناسه‌های تصادفی یکتا، تغییر برچسب مسیریابی در هر بازه زمانی، رد ACK تکراری و رد ACK خارج از بازه زمانی مجاز.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `چرخش شناسه موقت: ${eph1} → ${eph2}`,
+        `چرخش برچسب مسیریابی: ${tagEpoch1} → ${tagEpoch2}`,
+        `ACK اول: ${firstAck.ok ? 'معتبر' : 'خطا'} · تکراری: ${!replayedAck.ok ? replayedAck.reason : 'خطا'} · منقضی: ${!staleAck.ok ? staleAck.reason : 'خطا'}`,
       ],
     });
   }

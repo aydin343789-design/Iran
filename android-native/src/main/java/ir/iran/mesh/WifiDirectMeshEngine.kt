@@ -12,27 +12,31 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 /**
- * Native Android Wi-Fi Direct (Wi-Fi P2P) high-throughput mesh engine.
- * Forms routerless peer groups without internet, transfers encrypted messages
- * and large files with chunk-level resume offsets and SHA-256 verification.
- * Pairs with BleMeshEngine: BLE handles low-power discovery, Wi-Fi Direct
- * handles high-speed bulk payloads.
+ * Privacy-hardened native Android Wi-Fi Direct (Wi-Fi P2P) mesh engine.
+ * Security hardening:
+ *   - Keeps Wi-Fi P2P MAC addresses, device names, and raw IPs strictly in RAM.
+ *   - Emits ONLY opaque rotating peerToken handles upward to the service & JS bridge.
+ *   - Validates frame sizes, SHA-256 integrity on file chunks, and socket timeouts.
  */
 @SuppressLint("MissingPermission")
 class WifiDirectMeshEngine(
     private val context: Context,
-    private val onPeersChanged: (List<WifiP2pDevice>) -> Unit,
-    private val onGroupState: (formed: Boolean, isGroupOwner: Boolean, ownerAddress: String?) -> Unit,
-    private val onPacketReceived: (fromIp: String, payload: ByteArray) -> Unit,
+    private val onPeersChanged: (List<String>) -> Unit, // Opaque peerTokens only — NO deviceName/MAC
+    private val onGroupState: (formed: Boolean, isGroupOwner: Boolean, ownerToken: String?) -> Unit,
+    private val onPacketReceived: (fromPeerToken: String, payload: ByteArray) -> Unit,
     private val onTransferProgress: (transferId: String, receivedBytes: Long, totalBytes: Long) -> Unit,
     private val onError: (code: String, message: String) -> Unit
 ) {
     companion object {
         const val GROUP_PORT = 41999
         const val CHUNK_SIZE = 64 * 1024
+        const val MAX_MESSAGE_BYTES = 4 * 1024 * 1024
+        const val MAX_FILE_BYTES = 500L * 1024 * 1024
+        const val SOCKET_TIMEOUT_MS = 10_000
         const val FRAME_MESSAGE = 1
         const val FRAME_FILE_CHUNK = 2
     }
@@ -41,25 +45,55 @@ class WifiDirectMeshEngine(
     private var channel: WifiP2pManager.Channel? = null
     private val io = Executors.newCachedThreadPool()
     private var serverSocket: ServerSocket? = null
+
+    // Strictly RAM-only handle mappings: MAC addresses and peer IPs never leave this engine
+    private val addrToToken = ConcurrentHashMap<String, String>()
+    private val tokenToAddr = ConcurrentHashMap<String, String>()
+    private val ipToToken = ConcurrentHashMap<String, String>()
+    private val tokenToIp = ConcurrentHashMap<String, String>()
+
     @Volatile private var running = false
     @Volatile private var groupOwnerIp: String? = null
+    @Volatile private var groupOwnerToken: String? = null
+
+    private fun tokenForDeviceAddress(addr: String): String {
+        addrToToken[addr]?.let { return it }
+        val fresh = KeystoreCryptoVault.generateOpaquePeerToken("wfd")
+        val existing = addrToToken.putIfAbsent(addr, fresh)
+        val chosen = existing ?: fresh
+        tokenToAddr[chosen] = addr
+        return chosen
+    }
+
+    private fun tokenForIp(ip: String): String {
+        ipToToken[ip]?.let { return it }
+        val fresh = KeystoreCryptoVault.generateOpaquePeerToken("wip")
+        val existing = ipToToken.putIfAbsent(ip, fresh)
+        val chosen = existing ?: fresh
+        tokenToIp[chosen] = ip
+        return chosen
+    }
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) {
             when (intent.action) {
                 WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
                     p2pManager.requestPeers(channel) { peers ->
-                        onPeersChanged(peers.deviceList.toList())
+                        val tokens = peers.deviceList.map { tokenForDeviceAddress(it.deviceAddress) }
+                        onPeersChanged(tokens)
                     }
                 }
                 WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
                     p2pManager.requestConnectionInfo(channel) { info ->
                         if (info.groupFormed) {
-                            groupOwnerIp = info.groupOwnerAddress?.hostAddress
-                            onGroupState(true, info.isGroupOwner, groupOwnerIp)
+                            val ip = info.groupOwnerAddress?.hostAddress
+                            groupOwnerIp = ip
+                            groupOwnerToken = ip?.let { tokenForIp(it) }
+                            onGroupState(true, info.isGroupOwner, groupOwnerToken)
                             if (info.isGroupOwner) startGroupServer()
                         } else {
                             groupOwnerIp = null
+                            groupOwnerToken = null
                             onGroupState(false, false, null)
                         }
                     }
@@ -92,15 +126,26 @@ class WifiDirectMeshEngine(
         })
     }
 
-    fun connectToPeer(deviceAddress: String) {
+    fun connectByToken(peerToken: String) {
+        val realAddress = tokenToAddr[peerToken] ?: run {
+            onError("WIFI_P2P_UNKNOWN_TOKEN", "Unknown Wi-Fi Direct peer token")
+            return
+        }
         val ch = channel ?: return
-        val config = WifiP2pConfig().apply { this.deviceAddress = deviceAddress }
+        val config = WifiP2pConfig().apply { this.deviceAddress = realAddress }
         p2pManager.connect(ch, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {}
             override fun onFailure(reason: Int) {
                 onError("WIFI_P2P_CONNECT_FAILED", "Wi-Fi Direct connect failed: code=$reason")
             }
         })
+    }
+
+    private fun resolveTargetIp(peerToken: String?): String? {
+        if (!peerToken.isNullOrBlank()) {
+            tokenToIp[peerToken]?.let { return it }
+        }
+        return groupOwnerIp
     }
 
     private fun startGroupServer() {
@@ -112,22 +157,25 @@ class WifiDirectMeshEngine(
                     val client = serverSocket!!.accept()
                     io.execute { handleIncomingSocket(client) }
                 }
-            }.onFailure { err ->
-                onError("WIFI_P2P_SERVER_ERROR", err.message ?: "server_error")
+            }.onFailure {
+                onError("WIFI_P2P_SERVER_ERROR", "Wi-Fi Direct socket server stopped")
             }
         }
     }
 
     private fun handleIncomingSocket(socket: Socket) {
         socket.use { sock ->
+            sock.soTimeout = SOCKET_TIMEOUT_MS
+            val fromIp = sock.inetAddress?.hostAddress ?: return
+            val fromToken = tokenForIp(fromIp)
             val input = DataInputStream(sock.getInputStream())
             val frameType = input.readByte().toInt()
             if (frameType == FRAME_MESSAGE) {
                 val len = input.readInt()
-                if (len in 1..(4 * 1024 * 1024)) {
+                if (len in 1..MAX_MESSAGE_BYTES) {
                     val bytes = ByteArray(len)
                     input.readFully(bytes)
-                    onPacketReceived(sock.inetAddress.hostAddress ?: "", bytes)
+                    onPacketReceived(fromToken, bytes)
                 }
             } else if (frameType == FRAME_FILE_CHUNK) {
                 val transferId = input.readUTF()
@@ -135,21 +183,41 @@ class WifiDirectMeshEngine(
                 val totalSize = input.readLong()
                 val expectedSha = input.readUTF()
                 val len = input.readInt()
-                if (len in 1..CHUNK_SIZE && totalSize in 1..(500L * 1024 * 1024)) {
+                val validMeta = transferId.length in 1..64 &&
+                    expectedSha.length == 64 &&
+                    offset >= 0L &&
+                    len in 1..CHUNK_SIZE &&
+                    totalSize in 1..MAX_FILE_BYTES &&
+                    offset + len <= totalSize
+                if (validMeta) {
                     val bytes = ByteArray(len)
                     input.readFully(bytes)
-                    onTransferProgress(transferId, offset + len, totalSize)
-                    val packet = "$transferId:$offset:$totalSize:$expectedSha".toByteArray() + byteArrayOf(0) + bytes
-                    onPacketReceived(sock.inetAddress.hostAddress ?: "", packet)
+                    val chunkSha = MessageDigest.getInstance("SHA-256")
+                        .digest(bytes)
+                        .joinToString("") { "%02x".format(it) }
+                    val declaredChunkSha = input.readUTF()
+                    if (declaredChunkSha.equals(chunkSha, ignoreCase = true)) {
+                        onTransferProgress(transferId, offset + len, totalSize)
+                        val metaHeader = "$transferId:$offset:$totalSize:$expectedSha".toByteArray(Charsets.UTF_8)
+                        onPacketReceived(fromToken, metaHeader + byteArrayOf(0) + bytes)
+                    } else {
+                        onError("WIFI_P2P_CHUNK_CORRUPT", "Chunk SHA-256 mismatch")
+                    }
                 }
             }
         }
     }
 
-    fun sendEncryptedMessage(targetIp: String, payload: ByteArray, onResult: (Boolean) -> Unit) {
+    fun sendEncryptedMessageByToken(peerToken: String?, payload: ByteArray, onResult: (Boolean) -> Unit) {
+        val targetIp = resolveTargetIp(peerToken)
+        if (targetIp.isNullOrBlank() || payload.isEmpty() || payload.size > MAX_MESSAGE_BYTES) {
+            onResult(false)
+            return
+        }
         io.execute {
             val ok = runCatching {
                 Socket().use { socket ->
+                    socket.soTimeout = SOCKET_TIMEOUT_MS
                     socket.connect(InetSocketAddress(targetIp, GROUP_PORT), 6_000)
                     val out = DataOutputStream(socket.getOutputStream())
                     out.writeByte(FRAME_MESSAGE)
@@ -163,14 +231,19 @@ class WifiDirectMeshEngine(
         }
     }
 
-    /** Sends an encrypted file starting from resumeOffset (supports disconnect/resume). */
-    fun sendEncryptedFile(
-        targetIp: String,
+    /** Sends an encrypted file with per-chunk SHA-256 integrity verification and resume offset. */
+    fun sendEncryptedFileByToken(
+        peerToken: String?,
         transferId: String,
         encryptedFileBytes: ByteArray,
         resumeOffset: Long = 0L,
         onResult: (Boolean) -> Unit
     ) {
+        val targetIp = resolveTargetIp(peerToken)
+        if (targetIp.isNullOrBlank() || encryptedFileBytes.isEmpty() || encryptedFileBytes.size.toLong() > MAX_FILE_BYTES) {
+            onResult(false)
+            return
+        }
         io.execute {
             val sha = MessageDigest.getInstance("SHA-256")
                 .digest(encryptedFileBytes)
@@ -181,17 +254,22 @@ class WifiDirectMeshEngine(
             while (offset < total && running) {
                 val end = minOf(total, offset + CHUNK_SIZE).toInt()
                 val slice = encryptedFileBytes.copyOfRange(offset.toInt(), end)
+                val chunkSha = MessageDigest.getInstance("SHA-256")
+                    .digest(slice)
+                    .joinToString("") { "%02x".format(it) }
                 val sent = runCatching {
                     Socket().use { socket ->
+                        socket.soTimeout = SOCKET_TIMEOUT_MS
                         socket.connect(InetSocketAddress(targetIp, GROUP_PORT), 6_000)
                         val out = DataOutputStream(socket.getOutputStream())
                         out.writeByte(FRAME_FILE_CHUNK)
-                        out.writeUTF(transferId)
+                        out.writeUTF(transferId.take(64))
                         out.writeLong(offset)
                         out.writeLong(total)
                         out.writeUTF(sha)
                         out.writeInt(slice.size)
                         out.write(slice)
+                        out.writeUTF(chunkSha)
                         out.flush()
                     }
                     true
@@ -207,8 +285,16 @@ class WifiDirectMeshEngine(
         }
     }
 
+    fun currentGroupOwnerToken(): String? = groupOwnerToken
+
     fun stop() {
         running = false
+        groupOwnerIp = null
+        groupOwnerToken = null
+        addrToToken.clear()
+        tokenToAddr.clear()
+        ipToToken.clear()
+        tokenToIp.clear()
         runCatching { serverSocket?.close() }
         serverSocket = null
         runCatching { context.unregisterReceiver(receiver) }

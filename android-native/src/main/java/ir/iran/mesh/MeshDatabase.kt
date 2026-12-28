@@ -6,16 +6,22 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
 /**
- * Persistent Android SQLite database (WAL mode, v3) for Store-and-Forward DTN bundles,
- * exponential-backoff outbound queue, delivery receipts, resumable file transfer
- * checkpoints, missed offline alerts, and duplicate suppression cache.
+ * Minimal, encrypted persistent Android SQLite database (WAL mode, v4).
+ * Security hardening:
+ *   - All identifying metadata (chatId, alert title/body, DTN manifest, receipt tags)
+ *     is sealed at rest with hardware-backed Android Keystore AES-256-GCM (KS1: prefix).
+ *   - mailbox_tag stores ONLY one-way hashed opaque tags — NEVER raw MAC addresses or IPs.
+ *   - delivery_receipts require verified auth_tag + replay nonce.
+ *   - seen_packets enforces bounded replay protection with periodic TTL pruning.
  */
 class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
 
     companion object {
-        const val DB_NAME = "iran_mesh_store_v1.db"
-        const val DB_VERSION = 3
+        const val DB_NAME = "iran_mesh_store_v2.db"
+        const val DB_VERSION = 4
         private const val MAX_RETRY_BACKOFF_MS = 30L * 60L * 1000L // 30 minutes
+        private const val MAX_SEEN_ROWS = 4096
+        private const val ALERT_RETENTION_MS = 7L * 24 * 60 * 60 * 1000L // Minimal 7-day retention
     }
 
     data class OutboxRow(
@@ -50,9 +56,11 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
 
     data class DeliveryReceiptRow(
         val packetId: String,
-        val originNodeId: String,
-        val recipientNodeId: String,
+        val originTag: String,
+        val recipientTag: String,
         val medium: String,
+        val authTag: String,
+        val ackNonce: String,
         val ackedAt: Long
     )
 
@@ -71,7 +79,7 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
                 priority INTEGER NOT NULL,
                 size_bytes INTEGER NOT NULL,
                 expires_at INTEGER NOT NULL,
-                manifest_json TEXT NOT NULL,
+                manifest_sealed TEXT NOT NULL,
                 payload_blob BLOB NOT NULL
             )
         """)
@@ -88,7 +96,7 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
                 status TEXT NOT NULL,
                 retry_count INTEGER NOT NULL DEFAULT 0,
                 next_retry_at INTEGER NOT NULL,
-                last_error TEXT,
+                last_error_code TEXT,
                 created_at INTEGER NOT NULL,
                 expires_at INTEGER NOT NULL
             )
@@ -113,6 +121,7 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
                 expires_at INTEGER NOT NULL
             )
         """)
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_seen_exp ON seen_packets(expires_at)")
 
         createMissedAlertsTable(db)
         createDeliveryReceiptsTable(db)
@@ -121,10 +130,10 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     private fun createMissedAlertsTable(db: SQLiteDatabase) {
         db.execSQL("""
             CREATE TABLE IF NOT EXISTS missed_alerts (
-                event_id TEXT PRIMARY KEY,
-                chat_id TEXT NOT NULL,
-                title TEXT NOT NULL,
-                body TEXT NOT NULL,
+                event_id_hash TEXT PRIMARY KEY,
+                chat_id_sealed TEXT NOT NULL,
+                title_sealed TEXT NOT NULL,
+                body_sealed TEXT NOT NULL,
                 route TEXT NOT NULL,
                 priority TEXT NOT NULL,
                 seen INTEGER NOT NULL DEFAULT 0,
@@ -137,59 +146,76 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     private fun createDeliveryReceiptsTable(db: SQLiteDatabase) {
         db.execSQL("""
             CREATE TABLE IF NOT EXISTS delivery_receipts (
-                packet_id TEXT PRIMARY KEY,
-                origin_node_id TEXT NOT NULL,
-                recipient_node_id TEXT NOT NULL,
+                packet_id_hash TEXT PRIMARY KEY,
+                origin_tag_sealed TEXT NOT NULL,
+                recipient_tag_sealed TEXT NOT NULL,
                 medium TEXT NOT NULL,
+                auth_tag TEXT NOT NULL,
+                ack_nonce TEXT NOT NULL,
                 acked_at INTEGER NOT NULL
             )
         """)
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_receipts_origin ON delivery_receipts(origin_node_id, acked_at)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_receipts_acked ON delivery_receipts(acked_at)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        if (oldVersion < 2) {
-            createMissedAlertsTable(db)
-        }
-        if (oldVersion < 3) {
-            createDeliveryReceiptsTable(db)
-            db.execSQL("CREATE INDEX IF NOT EXISTS idx_dtn_recipient ON dtn_bundles(recipient_tag)")
-            db.execSQL("CREATE INDEX IF NOT EXISTS idx_outbox_status_retry ON outbox_queue(status, next_retry_at, priority)")
+        if (oldVersion < 4) {
+            // Drop legacy plaintext metadata tables to prevent residual device-identifying traces
+            db.execSQL("DROP TABLE IF EXISTS missed_alerts")
+            db.execSQL("DROP TABLE IF EXISTS delivery_receipts")
+            db.execSQL("DROP TABLE IF EXISTS dtn_bundles")
+            db.execSQL("DROP TABLE IF EXISTS outbox_queue")
+            onCreate(db)
         }
     }
 
+    /**
+     * Records a packet replay/dedup key ONLY if unseen or expired.
+     * Stores only a SHA-256 hash of the key so sender/packet IDs are not stored in plaintext.
+     */
     fun markSeenIfNew(dedupKey: String, ttlMs: Long = 3_600_000L): Boolean {
         val now = System.currentTimeMillis()
+        val keyHash = KeystoreCryptoVault.hashOpaqueTag("seen:$dedupKey", 32)
         val cursor = readableDatabase.rawQuery(
             "SELECT expires_at FROM seen_packets WHERE dedup_key = ?",
-            arrayOf(dedupKey)
+            arrayOf(keyHash)
         )
         val alreadySeen = cursor.use { it.moveToFirst() && it.getLong(0) > now }
         if (alreadySeen) return false
         val cv = ContentValues().apply {
-            put("dedup_key", dedupKey)
+            put("dedup_key", keyHash)
             put("expires_at", now + ttlMs)
         }
         writableDatabase.insertWithOnConflict("seen_packets", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+
+        // Bound table growth to avoid unbounded metadata retention
+        val countCursor = readableDatabase.rawQuery("SELECT COUNT(*) FROM seen_packets", null)
+        val count = countCursor.use { if (it.moveToFirst()) it.getInt(0) else 0 }
+        if (count > MAX_SEEN_ROWS) {
+            writableDatabase.delete("seen_packets", "expires_at <= ?", arrayOf(now.toString()))
+        }
         return true
     }
 
     // -------------------------------------------------------------------------
-    // Store-and-Forward Outbox Queue with Exponential Backoff & ACK Pruning
+    // Minimal Encrypted Store-and-Forward Outbox Queue
     // -------------------------------------------------------------------------
     fun enqueueOutbox(
         id: String,
         mailboxTag: String,
         wireCipher: String,
         priority: Int = 1,
-        policy: String = "keep-until-ack",
-        ttlMs: Long = 7L * 24 * 60 * 60 * 1000
+        policy: String = "ttl-expire",
+        ttlMs: Long = 48L * 60 * 60 * 1000L
     ) {
         val now = System.currentTimeMillis()
+        // Always hash mailboxTag so raw MAC/IP/static IDs can NEVER land in SQLite
+        val opaqueTag = KeystoreCryptoVault.hashOpaqueTag("mb:$mailboxTag", 16)
+        val idHash = KeystoreCryptoVault.hashOpaqueTag("ob:$id", 24)
         val cv = ContentValues().apply {
-            put("id", id)
-            put("mailbox_tag", mailboxTag)
-            put("wire_cipher", wireCipher)
+            put("id", idHash)
+            put("mailbox_tag", opaqueTag)
+            put("wire_cipher", KeystoreCryptoVault.sealText(wireCipher))
             put("priority", priority)
             put("policy", policy)
             put("status", "queued")
@@ -205,16 +231,18 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
         val now = System.currentTimeMillis()
         val rows = mutableListOf<OutboxRow>()
         val cursor = readableDatabase.rawQuery(
-            "SELECT id, mailbox_tag, wire_cipher, priority, retry_count FROM outbox_queue WHERE status = 'queued' AND next_retry_at <= ? ORDER BY priority DESC, created_at ASC LIMIT ?",
-            arrayOf(now.toString(), limit.toString())
+            "SELECT id, mailbox_tag, wire_cipher, priority, retry_count FROM outbox_queue WHERE status = 'queued' AND expires_at > ? AND next_retry_at <= ? ORDER BY priority DESC, created_at ASC LIMIT ?",
+            arrayOf(now.toString(), now.toString(), limit.toString())
         )
         cursor.use {
             while (it.moveToNext()) {
+                val cipher = KeystoreCryptoVault.unsealText(it.getString(2))
+                if (cipher.isEmpty()) continue
                 rows.add(
                     OutboxRow(
                         id = it.getString(0),
                         mailboxTag = it.getString(1),
-                        wireCipher = it.getString(2),
+                        wireCipher = cipher,
                         priority = it.getInt(3),
                         retryCount = it.getInt(4)
                     )
@@ -224,15 +252,14 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
         return rows
     }
 
-    fun markOutboxDelivered(id: String) {
-        val cv = ContentValues().apply {
-            put("status", "delivered")
-            put("last_error", null as String?)
-        }
-        writableDatabase.update("outbox_queue", cv, "id = ?", arrayOf(id))
+    fun markOutboxDelivered(idOrHash: String) {
+        // Remove delivered ciphertext promptly for data minimization
+        writableDatabase.delete("outbox_queue", "id = ?", arrayOf(idOrHash))
+        val hashed = KeystoreCryptoVault.hashOpaqueTag("ob:$idOrHash", 24)
+        writableDatabase.delete("outbox_queue", "id = ?", arrayOf(hashed))
     }
 
-    fun markOutboxRetry(id: String, error: String) {
+    fun markOutboxRetry(id: String, errorCode: String) {
         val cursor = readableDatabase.rawQuery(
             "SELECT retry_count FROM outbox_queue WHERE id = ?",
             arrayOf(id)
@@ -240,28 +267,43 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
         val currentRetries = cursor.use { if (it.moveToFirst()) it.getInt(0) else 0 }
         val nextRetries = currentRetries + 1
         val delayMs = (5_000L * (1L shl nextRetries.coerceAtMost(9))).coerceAtMost(MAX_RETRY_BACKOFF_MS)
+        // Store only short sanitized error codes — never raw peer strings or stack traces
+        val safeCode = errorCode.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(32)
         val cv = ContentValues().apply {
             put("retry_count", nextRetries)
             put("next_retry_at", System.currentTimeMillis() + delayMs)
-            put("last_error", error.take(160))
+            put("last_error_code", safeCode)
         }
         writableDatabase.update("outbox_queue", cv, "id = ?", arrayOf(id))
     }
 
-    fun recordDeliveryReceipt(packetId: String, originNodeId: String, recipientNodeId: String, medium: String) {
+    // -------------------------------------------------------------------------
+    // Authenticated Delivery Receipts (Encrypted Metadata + Auth Tag)
+    // -------------------------------------------------------------------------
+    fun recordDeliveryReceipt(
+        packetId: String,
+        originTag: String,
+        recipientTag: String,
+        medium: String,
+        authTag: String,
+        ackNonce: String
+    ) {
         val now = System.currentTimeMillis()
+        val pktHash = KeystoreCryptoVault.hashOpaqueTag("pkt:$packetId", 24)
         val cv = ContentValues().apply {
-            put("packet_id", packetId)
-            put("origin_node_id", originNodeId)
-            put("recipient_node_id", recipientNodeId)
-            put("medium", medium)
+            put("packet_id_hash", pktHash)
+            put("origin_tag_sealed", KeystoreCryptoVault.sealText(originTag))
+            put("recipient_tag_sealed", KeystoreCryptoVault.sealText(recipientTag))
+            put("medium", medium.take(24))
+            put("auth_tag", authTag.take(128))
+            put("ack_nonce", ackNonce.take(64))
             put("acked_at", now)
         }
         writableDatabase.beginTransaction()
         try {
             writableDatabase.insertWithOnConflict("delivery_receipts", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-            val delivered = ContentValues().apply { put("status", "delivered") }
-            writableDatabase.update("outbox_queue", delivered, "id = ? OR id LIKE ?", arrayOf(packetId, "%:$packetId"))
+            val obHash = KeystoreCryptoVault.hashOpaqueTag("ob:$originTag:$packetId", 24)
+            writableDatabase.delete("outbox_queue", "id = ?", arrayOf(obHash))
             writableDatabase.setTransactionSuccessful()
         } finally {
             writableDatabase.endTransaction()
@@ -269,30 +311,40 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     }
 
     fun getDeliveryReceipt(packetId: String): DeliveryReceiptRow? {
+        val pktHash = KeystoreCryptoVault.hashOpaqueTag("pkt:$packetId", 24)
         val cursor = readableDatabase.rawQuery(
-            "SELECT packet_id, origin_node_id, recipient_node_id, medium, acked_at FROM delivery_receipts WHERE packet_id = ?",
-            arrayOf(packetId)
+            "SELECT packet_id_hash, origin_tag_sealed, recipient_tag_sealed, medium, auth_tag, ack_nonce, acked_at FROM delivery_receipts WHERE packet_id_hash = ?",
+            arrayOf(pktHash)
         )
         return cursor.use {
             if (it.moveToFirst()) {
-                DeliveryReceiptRow(it.getString(0), it.getString(1), it.getString(2), it.getString(3), it.getLong(4))
+                DeliveryReceiptRow(
+                    packetId = it.getString(0),
+                    originTag = KeystoreCryptoVault.unsealText(it.getString(1)),
+                    recipientTag = KeystoreCryptoVault.unsealText(it.getString(2)),
+                    medium = it.getString(3),
+                    authTag = it.getString(4),
+                    ackNonce = it.getString(5),
+                    ackedAt = it.getLong(6)
+                )
             } else null
         }
     }
 
     // -------------------------------------------------------------------------
-    // DTN Bundle Storage (Serval Rhizome-style Store-and-Forward)
+    // DTN Bundle Storage (Sealed Manifest + Opaque Recipient Tag)
     // -------------------------------------------------------------------------
     fun saveDtnBundle(bundle: DtnBundleRow) {
+        val opaqueRecipient = KeystoreCryptoVault.hashOpaqueTag("rcpt:${bundle.recipientTag}", 16)
         val cv = ContentValues().apply {
             put("id", bundle.id)
             put("version", bundle.version)
-            put("service", bundle.service)
-            put("recipient_tag", bundle.recipientTag)
+            put("service", bundle.service.take(32))
+            put("recipient_tag", opaqueRecipient)
             put("priority", bundle.priority)
             put("size_bytes", bundle.sizeBytes)
             put("expires_at", bundle.expiresAt)
-            put("manifest_json", bundle.manifestJson)
+            put("manifest_sealed", KeystoreCryptoVault.sealText(bundle.manifestJson))
             put("payload_blob", bundle.payloadBlob)
         }
         writableDatabase.insertWithOnConflict("dtn_bundles", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
@@ -301,7 +353,7 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     fun getDtnBundle(id: String): DtnBundleRow? {
         val now = System.currentTimeMillis()
         val cursor = readableDatabase.rawQuery(
-            "SELECT id, version, service, recipient_tag, priority, size_bytes, expires_at, manifest_json, payload_blob FROM dtn_bundles WHERE id = ? AND expires_at > ?",
+            "SELECT id, version, service, recipient_tag, priority, size_bytes, expires_at, manifest_sealed, payload_blob FROM dtn_bundles WHERE id = ? AND expires_at > ?",
             arrayOf(id, now.toString())
         )
         return cursor.use {
@@ -314,7 +366,7 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
                     priority = it.getInt(4),
                     sizeBytes = it.getInt(5),
                     expiresAt = it.getLong(6),
-                    manifestJson = it.getString(7),
+                    manifestJson = KeystoreCryptoVault.unsealText(it.getString(7)),
                     payloadBlob = it.getBlob(8)
                 )
             } else null
@@ -334,6 +386,9 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
         return out
     }
 
+    // -------------------------------------------------------------------------
+    // Sealed Missed Offline Alerts (Zero Plaintext Content at Rest)
+    // -------------------------------------------------------------------------
     fun recordMissedAlert(
         eventId: String,
         chatId: String,
@@ -342,13 +397,14 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
         route: String,
         priority: String
     ) {
+        val eventHash = KeystoreCryptoVault.hashOpaqueTag("ev:$eventId", 24)
         val cv = ContentValues().apply {
-            put("event_id", eventId)
-            put("chat_id", chatId)
-            put("title", title)
-            put("body", body)
-            put("route", route)
-            put("priority", priority)
+            put("event_id_hash", eventHash)
+            put("chat_id_sealed", KeystoreCryptoVault.sealText(chatId))
+            put("title_sealed", KeystoreCryptoVault.sealText(title))
+            put("body_sealed", KeystoreCryptoVault.sealText(body))
+            put("route", route.take(24))
+            put("priority", priority.take(16))
             put("seen", 0)
             put("created_at", System.currentTimeMillis())
         }
@@ -358,7 +414,7 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     fun listUnseenAlerts(limit: Int = 50): List<MissedAlertRow> {
         val rows = mutableListOf<MissedAlertRow>()
         val cursor = readableDatabase.rawQuery(
-            "SELECT event_id, chat_id, title, body, route, priority, created_at FROM missed_alerts WHERE seen = 0 ORDER BY created_at DESC LIMIT ?",
+            "SELECT event_id_hash, chat_id_sealed, title_sealed, body_sealed, route, priority, created_at FROM missed_alerts WHERE seen = 0 ORDER BY created_at DESC LIMIT ?",
             arrayOf(limit.toString())
         )
         cursor.use {
@@ -366,9 +422,9 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
                 rows.add(
                     MissedAlertRow(
                         eventId = it.getString(0),
-                        chatId = it.getString(1),
-                        title = it.getString(2),
-                        body = it.getString(3),
+                        chatId = KeystoreCryptoVault.unsealText(it.getString(1)),
+                        title = KeystoreCryptoVault.unsealText(it.getString(2)),
+                        body = KeystoreCryptoVault.unsealText(it.getString(3)),
                         route = it.getString(4),
                         priority = it.getString(5),
                         createdAt = it.getLong(6)
@@ -385,23 +441,30 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     }
 
     fun getPendingOutboxCount(): Int {
-        val cursor = readableDatabase.rawQuery("SELECT COUNT(*) FROM outbox_queue WHERE status = 'queued'", null)
+        val now = System.currentTimeMillis()
+        val cursor = readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM outbox_queue WHERE status = 'queued' AND expires_at > ?",
+            arrayOf(now.toString())
+        )
         return cursor.use { if (it.moveToFirst()) it.getInt(0) else 0 }
     }
 
     fun getDtnCount(): Int {
         val now = System.currentTimeMillis()
-        val cursor = readableDatabase.rawQuery("SELECT COUNT(*) FROM dtn_bundles WHERE expires_at > ?", arrayOf(now.toString()))
+        val cursor = readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM dtn_bundles WHERE expires_at > ?",
+            arrayOf(now.toString())
+        )
         return cursor.use { if (it.moveToFirst()) it.getInt(0) else 0 }
     }
 
     fun updateTransferOffset(transferId: String, direction: String, totalBytes: Long, offset: Long, sha256: String) {
         val cv = ContentValues().apply {
-            put("transfer_id", transferId)
-            put("direction", direction)
+            put("transfer_id", KeystoreCryptoVault.hashOpaqueTag("tx:$transferId", 24))
+            put("direction", direction.take(12))
             put("total_bytes", totalBytes)
             put("confirmed_offset", offset)
-            put("expected_sha256", sha256)
+            put("expected_sha256", sha256.take(64))
             put("status", if (offset >= totalBytes) "completed" else "active")
             put("updated_at", System.currentTimeMillis())
         }
@@ -409,9 +472,10 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     }
 
     fun getTransferOffset(transferId: String): Long {
+        val txHash = KeystoreCryptoVault.hashOpaqueTag("tx:$transferId", 24)
         val cursor = readableDatabase.rawQuery(
             "SELECT confirmed_offset FROM transfer_checkpoints WHERE transfer_id = ?",
-            arrayOf(transferId)
+            arrayOf(txHash)
         )
         return cursor.use { if (it.moveToFirst()) it.getLong(0) else 0L }
     }
@@ -420,15 +484,12 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
         val now = System.currentTimeMillis()
         var removed = 0
         removed += writableDatabase.delete("dtn_bundles", "expires_at <= ?", arrayOf(now.toString()))
-        removed += writableDatabase.delete(
-            "outbox_queue",
-            "policy = 'ttl-expire' AND expires_at <= ? AND status != 'delivered'",
-            arrayOf(now.toString())
-        )
+        removed += writableDatabase.delete("outbox_queue", "expires_at <= ?", arrayOf(now.toString()))
         removed += writableDatabase.delete("seen_packets", "expires_at <= ?", arrayOf(now.toString()))
-        val oldAlertsCutoff = now - 30L * 24 * 60 * 60 * 1000L
-        removed += writableDatabase.delete("missed_alerts", "seen = 1 AND created_at <= ?", arrayOf(oldAlertsCutoff.toString()))
+        val oldAlertsCutoff = now - ALERT_RETENTION_MS
+        removed += writableDatabase.delete("missed_alerts", "created_at <= ?", arrayOf(oldAlertsCutoff.toString()))
         removed += writableDatabase.delete("delivery_receipts", "acked_at <= ?", arrayOf(oldAlertsCutoff.toString()))
+        removed += writableDatabase.delete("transfer_checkpoints", "updated_at <= ?", arrayOf(oldAlertsCutoff.toString()))
         return removed
     }
 }

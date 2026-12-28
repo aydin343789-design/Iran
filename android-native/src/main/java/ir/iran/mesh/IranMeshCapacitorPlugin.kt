@@ -14,7 +14,7 @@ import org.json.JSONObject
 
 /**
  * Real Capacitor plugin bridge exposing MeshNativePlugin to src/core/native.ts
- * under window.Capacitor.Plugins.IranMesh.
+ * under window.Capacitor.Plugins.IranMesh (1:1 aligned contract, zero MAC/RSSI leaks).
  */
 @CapacitorPlugin(
     name = "IranMesh",
@@ -41,8 +41,7 @@ class IranMeshCapacitorPlugin : Plugin() {
         MeshNativePlugin.attachListener(object : MeshNativePlugin.Listener {
             override fun onEvent(eventName: String, jsonPayload: String) {
                 val obj = runCatching {
-                    val parsed = JSONObject(jsonPayload)
-                    JSObject.fromJSONObject(parsed)
+                    JSObject.fromJSONObject(JSONObject(jsonPayload))
                 }.getOrElse { JSObject() }
                 notifyListeners(eventName, obj)
             }
@@ -67,9 +66,21 @@ class IranMeshCapacitorPlugin : Plugin() {
     }
 
     @PluginMethod
+    fun getProtocolInfo(call: PluginCall) {
+        val json = MeshNativePlugin.getProtocolInfoJson()
+        call.resolve(JSObject.fromJSONObject(JSONObject(json)))
+    }
+
+    @PluginMethod
+    fun rotateEphemeralId(call: PluginCall) {
+        val nextId = MeshNativePlugin.rotateEphemeralId()
+        call.resolve(JSObject().put("ephemeralId", nextId))
+    }
+
+    @PluginMethod
     fun startMeshService(call: PluginCall) {
-        val nodeId = call.getString("nodeId") ?: "00000001"
-        MeshNativePlugin.startMeshService(context, nodeId)
+        val sessionSeed = call.getString("sessionSeed")
+        MeshNativePlugin.startMeshService(context, sessionSeed)
         call.resolve(JSObject().put("running", true))
     }
 
@@ -108,7 +119,7 @@ class IranMeshCapacitorPlugin : Plugin() {
 
     @PluginMethod
     fun showNotification(call: PluginCall) {
-        val title = call.getString("title") ?: "پیام جدید در ایران"
+        val title = call.getString("title") ?: "پیام جدید در پاسارگاد"
         val body = call.getString("body") ?: ""
         val chatId = call.getString("chatId")
         val route = call.getString("route") ?: "mesh"
@@ -149,9 +160,7 @@ class IranMeshCapacitorPlugin : Plugin() {
 
     @PluginMethod
     fun startKeepAlive(call: PluginCall) {
-        val nodeId = context.getSharedPreferences("iran_mesh_prefs", android.content.Context.MODE_PRIVATE)
-            .getString("node_id", "00000001") ?: "00000001"
-        MeshNativePlugin.startMeshService(context, nodeId)
+        MeshNativePlugin.startMeshService(context, null)
         call.resolve(JSObject().put("running", true))
     }
 
@@ -163,23 +172,23 @@ class IranMeshCapacitorPlugin : Plugin() {
 
     @PluginMethod
     fun sendBleEncrypted(call: PluginCall) {
-        val address = call.getString("address") ?: "*"
+        val peerToken = call.getString("peerToken") ?: "*"
         val msgId = call.getInt("msgId") ?: (System.currentTimeMillis() and 0x7fffffff).toInt()
         val dataB64 = call.getString("dataB64")
             ?: return call.reject("dataB64 is required")
         val resumeFromSeq = call.getInt("resumeFromSeq") ?: 0
-        val (sentLive, queued) = MeshNativePlugin.sendBleEncrypted(context, address, msgId, dataB64, resumeFromSeq)
+        val (sentLive, queued) = MeshNativePlugin.sendBleEncrypted(context, peerToken, msgId, dataB64, resumeFromSeq)
         call.resolve(JSObject().put("ok", sentLive || queued).put("sentLive", sentLive).put("queued", queued))
     }
 
     @PluginMethod
     fun sendWifiDirectFile(call: PluginCall) {
-        val targetIp = call.getString("targetIp") ?: ""
+        val peerToken = call.getString("peerToken") ?: ""
         val transferId = call.getString("transferId") ?: "wfd-${System.currentTimeMillis()}"
         val dataB64 = call.getString("dataB64")
             ?: return call.reject("dataB64 is required")
         val resumeOffset = call.getLong("resumeOffset") ?: 0L
-        MeshNativePlugin.sendWifiDirectFile(context, targetIp, transferId, dataB64, resumeOffset) { ok, queued ->
+        MeshNativePlugin.sendWifiDirectFile(context, peerToken, transferId, dataB64, resumeOffset) { ok, queued ->
             call.resolve(JSObject().put("ok", ok || queued).put("sentLive", ok).put("queued", queued))
         }
     }
@@ -217,7 +226,7 @@ class IranMeshCapacitorPlugin : Plugin() {
 
     @PluginMethod
     fun saveFile(call: PluginCall) {
-        val fileName = call.getString("fileName") ?: "iran-file"
+        val fileName = call.getString("fileName") ?: "pasargad-file"
         val mimeType = call.getString("mimeType") ?: "application/octet-stream"
         val base64 = call.getString("base64") ?: return call.reject("base64 is required")
         val openAfter = call.getBoolean("open") ?: false
@@ -234,7 +243,7 @@ class IranMeshCapacitorPlugin : Plugin() {
     fun downloadFile(call: PluginCall) {
         val id = call.getString("id") ?: "dl-${System.currentTimeMillis()}"
         val requests = call.getArray("requests") ?: return call.reject("requests is required")
-        val fileName = call.getString("fileName") ?: "iran-download"
+        val fileName = call.getString("fileName") ?: "pasargad-download"
         val mimeType = call.getString("mimeType")
         MeshNativePlugin.downloadFile(context, id, requests, fileName, mimeType) { saved, err ->
             if (saved != null) {

@@ -16,7 +16,9 @@ import {
 import { bytesToBase64Url, bytesToUtf8, utf8ToBytes } from '../src/core/encoding.ts';
 import {
   createDeliveryReceipt,
+  createEphemeralNodeId,
   createRoutedFrame,
+  deriveEphemeralRoutingTag,
   deriveNodeIdHex,
   evaluateRoutedHop,
   verifyDeliveryReceipt,
@@ -117,7 +119,21 @@ const receipt = createDeliveryReceipt({
   hopsTaken: atC.hopsTaken,
   medium: 'wifi-direct',
 });
-assert(verifyDeliveryReceipt(receipt, nodeA, nodeC).ok, 'Phone A verified Ed25519-signed delivery receipt from Phone C');
-assert(!verifyDeliveryReceipt({ ...receipt, recipientNodeId: nodeB }, nodeA, nodeC).ok, 'Forged receipt spoofing Phone B rejected');
+const seenAckNonces = new Set<string>();
+const ackNow = receipt.ackedAt;
+assert(verifyDeliveryReceipt(receipt, nodeA, nodeC, { seenAckNonces, now: ackNow }).ok, 'Phone A verified Ed25519-signed delivery receipt from Phone C');
+assert(!verifyDeliveryReceipt({ ...receipt, recipientNodeId: nodeB }, nodeA, nodeC, { now: ackNow }).ok, 'Forged receipt spoofing Phone B rejected');
 
-console.log('\nALL 3-PHONE AIRPLANE-MODE MESH CHECKS PASSED (A -> B -> C + ACK C -> B -> A)');
+// Phase 5: Replay & ephemeral rotation checks
+const replayedAck = verifyDeliveryReceipt(receipt, nodeA, nodeC, { seenAckNonces, now: ackNow });
+assert(!replayedAck.ok && replayedAck.reason === 'ACK_REPLAYED', 'Replayed ACK nonce rejected');
+const staleAck = verifyDeliveryReceipt(receipt, nodeA, nodeC, { now: ackNow + 10 * 60 * 1000 });
+assert(!staleAck.ok && staleAck.reason === 'ACK_TIMESTAMP_OUT_OF_WINDOW', 'Stale ACK outside ±5 min window rejected');
+const tagT0 = deriveEphemeralRoutingTag(nodeA, ackNow);
+const tagT1 = deriveEphemeralRoutingTag(nodeA, ackNow + 20 * 60 * 1000);
+assert(tagT0 !== tagT1 && tagT0 !== nodeA, `Ephemeral routing tag rotated (${tagT0} -> ${tagT1})`);
+const ephA = createEphemeralNodeId();
+const ephB = createEphemeralNodeId();
+assert(ephA !== ephB && ephA !== '00000000' && ephA !== 'ffffffff', 'Rotating ephemeral IDs are unique and valid');
+
+console.log('\nALL 3-PHONE AIRPLANE-MODE MESH + PRIVACY HARDENING CHECKS PASSED (A -> B -> C + ACK C -> B -> A)');

@@ -22,9 +22,11 @@ import java.net.URL
 import java.util.concurrent.Executors
 
 /**
- * Typed JavaScript bridge adapter for Capacitor / Android WebView.
- * Exposes native BLE GATT, Wi-Fi Direct, Keystore sealing, Foreground Service,
- * Downloads/FileProvider, native HTTP, and battery exemption controls to src/core/native.ts.
+ * Privacy-hardened typed JavaScript bridge adapter matching src/core/native.ts 1:1.
+ * Security guarantees:
+ *   - No static node_id persisted in SharedPreferences.
+ *   - No MAC addresses, device names, peer IPs, or RSSI values emitted in bridge events.
+ *   - Outbox mailbox_tag stores only one-way hashed opaque tags.
  */
 object MeshNativePlugin {
     interface Listener {
@@ -38,15 +40,15 @@ object MeshNativePlugin {
         listener = target
     }
 
-    fun startMeshService(context: Context, nodeIdHex: String) {
-        context.getSharedPreferences("iran_mesh_prefs", Context.MODE_PRIVATE)
+    fun startMeshService(context: Context, sessionSeed: String? = null) {
+        context.getSharedPreferences(MeshForegroundService.PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean("background_enabled", true)
-            .putString("node_id", nodeIdHex.take(8))
+            .putBoolean(MeshForegroundService.KEY_BACKGROUND_ENABLED, true)
+            .remove("node_id") // Scrub any legacy static node_id
             .apply()
         val intent = Intent(context, MeshForegroundService::class.java).apply {
             action = MeshForegroundService.ACTION_START
-            putExtra("nodeId", nodeIdHex.take(8))
+            if (!sessionSeed.isNullOrBlank()) putExtra("sessionSeed", sessionSeed.take(8))
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             context.startForegroundService(intent)
@@ -56,9 +58,9 @@ object MeshNativePlugin {
     }
 
     fun stopMeshService(context: Context) {
-        context.getSharedPreferences("iran_mesh_prefs", Context.MODE_PRIVATE)
+        context.getSharedPreferences(MeshForegroundService.PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean("background_enabled", false)
+            .putBoolean(MeshForegroundService.KEY_BACKGROUND_ENABLED, false)
             .apply()
         val intent = Intent(context, MeshForegroundService::class.java).apply {
             action = MeshForegroundService.ACTION_STOP
@@ -73,25 +75,29 @@ object MeshNativePlugin {
         context.startService(intent)
     }
 
-    /** Sends an encrypted payload directly over BLE GATT; falls back honestly to SQLite outbox if offline. */
+    fun rotateEphemeralId(): String {
+        return MeshForegroundService.activeInstance?.rotateEphemeralIdentity()
+            ?: KeystoreCryptoVault.generateEphemeralNodeIdHex()
+    }
+
+    /** Sends an encrypted payload using an opaque peerToken; queues encrypted copy if offline. */
     fun sendBleEncrypted(
         context: Context,
-        address: String,
+        peerToken: String,
         msgId: Int,
         dataB64: String,
         resumeFromSeq: Int = 0
     ): Pair<Boolean, Boolean> {
         val bytes = Base64.decode(dataB64, Base64.NO_WRAP)
         val svc = MeshForegroundService.activeInstance
-        val sentLive = svc?.sendBleDirect(address, msgId, bytes, resumeFromSeq) ?: false
+        val sentLive = svc?.sendBleDirect(peerToken, msgId, bytes, resumeFromSeq) ?: false
         if (sentLive) return true to false
 
-        // Queue in persistent SQLite Store-and-Forward outbox so it flushes when a peer connects
         val db = MeshDatabase(context)
         try {
             db.enqueueOutbox(
                 id = "ble-${msgId}-${System.currentTimeMillis()}",
-                mailboxTag = address.ifBlank { "broadcast" },
+                mailboxTag = peerToken.ifBlank { "broadcast" },
                 wireCipher = dataB64,
                 priority = 1
             )
@@ -101,10 +107,10 @@ object MeshNativePlugin {
         return false to true
     }
 
-    /** Sends an encrypted file over Wi-Fi Direct with chunk-level resume and progress events. */
+    /** Sends an encrypted file over Wi-Fi Direct using an opaque peerToken with SHA-256 verification. */
     fun sendWifiDirectFile(
         context: Context,
-        targetIp: String,
+        peerToken: String,
         transferId: String,
         dataB64: String,
         resumeOffset: Long = 0L,
@@ -112,7 +118,7 @@ object MeshNativePlugin {
     ) {
         val bytes = Base64.decode(dataB64, Base64.NO_WRAP)
         val svc = MeshForegroundService.activeInstance
-        val started = svc?.sendWifiDirectFileDirect(targetIp, transferId, bytes, resumeOffset) { ok ->
+        val started = svc?.sendWifiDirectFileDirect(peerToken, transferId, bytes, resumeOffset) { ok ->
             onComplete(ok, false)
         } ?: false
 
@@ -122,7 +128,7 @@ object MeshNativePlugin {
                 db.updateTransferOffset(transferId, "send", bytes.size.toLong(), resumeOffset, "")
                 db.enqueueOutbox(
                     id = "wfd-$transferId",
-                    mailboxTag = targetIp.ifBlank { "group" },
+                    mailboxTag = peerToken.ifBlank { "group" },
                     wireCipher = dataB64,
                     priority = 1
                 )
@@ -131,6 +137,24 @@ object MeshNativePlugin {
             }
             onComplete(false, true)
         }
+    }
+
+    fun getProtocolInfoJson(): String {
+        val ephId = MeshForegroundService.activeInstance?.currentEphemeralId()
+            ?: KeystoreCryptoVault.generateEphemeralNodeIdHex()
+        return JSONObject().apply {
+            put("protocolVersion", 2)
+            put("headerBytes", IranMeshRouter.HEADER_BYTES)
+            put("maxPacketBytes", IranMeshRouter.MAX_PACKET_BYTES)
+            put("maxBlePacketBytes", IranMeshRouter.MAX_BLE_PACKET_BYTES)
+            put("maxHopLimit", IranMeshRouter.MAX_HOP_LIMIT)
+            put("ephemeralRotationMs", IranMeshRouter.EPHEMERAL_ROTATION_MS)
+            put("replayWindowMs", IranMeshRouter.MAX_ACK_CLOCK_SKEW_MS)
+            put("ephemeralId", ephId)
+            put("authenticatedAck", "HMAC-SHA256-v2")
+            put("storageEncryption", "AndroidKeyStore-AES-256-GCM")
+            put("macAndRssiExposure", false)
+        }.toString()
     }
 
     fun requestBatteryExemption(context: Context, activity: Activity?): Boolean {
@@ -158,7 +182,7 @@ object MeshNativePlugin {
             .replace("..", "_")
             .trim()
             .take(120)
-        return cleaned.ifBlank { "iran-file-${System.currentTimeMillis()}" }
+        return cleaned.ifBlank { "pasargad-file-${System.currentTimeMillis()}" }
     }
 
     fun saveFile(
@@ -178,7 +202,7 @@ object MeshNativePlugin {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, safeName)
                 put(MediaStore.Downloads.MIME_TYPE, safeMime)
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Iran")
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Pasargad")
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val resolver = context.contentResolver
@@ -188,9 +212,9 @@ object MeshNativePlugin {
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)
             resolver.update(savedUri, values, null, null)
-            savedPath = "${Environment.DIRECTORY_DOWNLOADS}/Iran/$safeName"
+            savedPath = "${Environment.DIRECTORY_DOWNLOADS}/Pasargad/$safeName"
         } else {
-            val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "Iran")
+            val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "Pasargad")
             if (!dir.exists()) dir.mkdirs()
             val outFile = File(dir, safeName)
             val baseCanonical = dir.canonicalPath + File.separator
@@ -369,7 +393,15 @@ object MeshNativePlugin {
             val dtn = db.getDtnCount()
             val alerts = db.listUnseenAlerts(100).size
             val notifOk = IranAlertNotifier.isPermissionGranted(context)
-            """{"pendingOutbox":$outbox,"dtnBundles":$dtn,"missedAlerts":$alerts,"notificationsGranted":$notifOk}"""
+            val ephId = MeshForegroundService.activeInstance?.currentEphemeralId()
+                ?: KeystoreCryptoVault.generateEphemeralNodeIdHex()
+            JSONObject().apply {
+                put("pendingOutbox", outbox)
+                put("dtnBundles", dtn)
+                put("missedAlerts", alerts)
+                put("notificationsGranted", notifOk)
+                put("ephemeralId", ephId)
+            }.toString()
         } finally {
             db.close()
         }
@@ -382,34 +414,54 @@ object MeshNativePlugin {
         Base64.encodeToString(KeystoreCryptoVault.unsealSecret(sealedBase64), Base64.NO_WRAP)
 
     internal fun emitDownloadProgress(id: String, percent: Int) {
-        listener?.onEvent("downloadProgress", """{"id":"${escape(id)}","percent":$percent}""")
+        listener?.onEvent("downloadProgress", JSONObject().put("id", id).put("percent", percent).toString())
     }
 
-    internal fun emitPeerEvent(medium: String, nodeId: String, address: String, rssi: Int, connected: Boolean) {
+    /** Privacy-safe peer event: emits ONLY medium, opaque peerToken, and connected flag (NO MAC, NO RSSI, NO deviceName). */
+    internal fun emitPeerEvent(medium: String, peerToken: String, connected: Boolean) {
         listener?.onEvent(
             "meshPeer",
-            """{"medium":"$medium","nodeId":"${escape(nodeId)}","address":"${escape(address)}","rssi":$rssi,"connected":$connected}"""
+            JSONObject()
+                .put("medium", medium)
+                .put("peerToken", peerToken)
+                .put("connected", connected)
+                .toString()
         )
     }
 
-    internal fun emitPacketEvent(medium: String, from: String, bytes: ByteArray) {
+    internal fun emitPacketEvent(medium: String, fromPeerToken: String, bytes: ByteArray) {
         val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-        listener?.onEvent("meshPacket", """{"medium":"$medium","from":"${escape(from)}","dataB64":"$b64"}""")
+        listener?.onEvent(
+            "meshPacket",
+            JSONObject()
+                .put("medium", medium)
+                .put("fromToken", fromPeerToken)
+                .put("dataB64", b64)
+                .toString()
+        )
     }
 
-    internal fun emitGroupEvent(formed: Boolean, isOwner: Boolean, ownerIp: String?) {
-        val ip = ownerIp?.let { "\"${escape(it)}\"" } ?: "null"
-        listener?.onEvent("wifiDirectGroup", """{"formed":$formed,"isOwner":$isOwner,"ownerIp":$ip}""")
+    /** Privacy-safe Wi-Fi Direct group event: emits opaque ownerToken instead of raw IP. */
+    internal fun emitGroupEvent(formed: Boolean, isOwner: Boolean, ownerToken: String?) {
+        val obj = JSONObject()
+            .put("formed", formed)
+            .put("isOwner", isOwner)
+        if (ownerToken != null) obj.put("ownerToken", ownerToken)
+        else obj.put("ownerToken", JSONObject.NULL)
+        listener?.onEvent("wifiDirectGroup", obj.toString())
     }
 
     internal fun emitTransferProgress(transferId: String, received: Long, total: Long) {
-        listener?.onEvent("transferProgress", """{"id":"${escape(transferId)}","received":$received,"total":$total}""")
+        listener?.onEvent(
+            "transferProgress",
+            JSONObject().put("id", transferId).put("received", received).put("total", total).toString()
+        )
     }
 
     internal fun emitErrorEvent(medium: String, code: String, message: String) {
-        listener?.onEvent("meshError", """{"medium":"$medium","code":"${escape(code)}","message":"${escape(message)}"}""")
+        listener?.onEvent(
+            "meshError",
+            JSONObject().put("medium", medium).put("code", code).put("message", message).toString()
+        )
     }
-
-    private fun escape(s: String): String =
-        s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ")
 }

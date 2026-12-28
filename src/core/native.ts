@@ -43,25 +43,43 @@ export interface NativeEventData {
   id?: string;
   percent?: number;
   medium?: 'ble-gatt' | 'wifi-direct';
-  nodeId?: string;
-  address?: string;
-  rssi?: number;
+  /** Opaque rotating RAM-only peer handle (never a MAC address, device name, or IP). */
+  peerToken?: string;
+  /** Opaque sender peer handle for incoming mesh packets. */
+  fromToken?: string;
   connected?: boolean;
-  from?: string;
   dataB64?: string;
   formed?: boolean;
   isOwner?: boolean;
-  ownerIp?: string | null;
+  /** Opaque Wi-Fi Direct group owner handle (never a raw IP address). */
+  ownerToken?: string | null;
   received?: number;
   total?: number;
   code?: string;
   message?: string;
 }
+
+export interface NativeProtocolInfo {
+  protocolVersion: number;
+  headerBytes: number;
+  maxPacketBytes: number;
+  maxBlePacketBytes: number;
+  maxHopLimit: number;
+  ephemeralRotationMs: number;
+  replayWindowMs: number;
+  ephemeralId: string;
+  authenticatedAck: string;
+  storageEncryption: string;
+  macAndRssiExposure: boolean;
+}
+
 export interface NativeDownloadSource { url: string; method?: string; headers?: Record<string, string>; body?: string }
 export interface NativeSavedFile { path: string; uri?: string; mimeType?: string }
 
 interface PasargadNativeApi {
   getInfo(): Promise<{ versionCode: number; versionName: string; packageName: string; sdk: number }>;
+  getProtocolInfo(): Promise<NativeProtocolInfo>;
+  rotateEphemeralId(): Promise<{ ephemeralId: string }>;
   checkNotificationPermission(): Promise<{ granted: boolean }>;
   requestNotificationPermission(): Promise<{ granted: boolean }>;
   showNotification(options: {
@@ -73,21 +91,32 @@ interface PasargadNativeApi {
     eventId?: string;
   }): Promise<{ shown: boolean }>;
   clearNotifications(options: { chatId: string }): Promise<void>;
-  getOfflineStatus?(): Promise<{
+  getOfflineStatus(): Promise<{
     pendingOutbox: number;
     dtnBundles: number;
     missedAlerts: number;
     notificationsGranted: boolean;
+    ephemeralId: string;
   }>;
-  flushOutbox?(): Promise<void>;
+  flushOutbox(): Promise<void>;
   startKeepAlive(options?: { title?: string; body?: string }): Promise<{ running: boolean }>;
   stopKeepAlive(): Promise<{ running: boolean }>;
-  startMeshService?(options: { nodeId: string }): Promise<{ running: boolean }>;
-  stopMeshService?(): Promise<{ running: boolean }>;
-  sendBleEncrypted?(options: { address: string; msgId: number; dataB64: string; resumeFromSeq?: number }): Promise<{ ok: boolean; sentLive?: boolean; queued?: boolean }>;
-  sendWifiDirectFile?(options: { targetIp: string; transferId: string; dataB64: string; resumeOffset?: number }): Promise<{ ok: boolean; sentLive?: boolean; queued?: boolean }>;
-  sealPrivateKey?(options: { plaintextBase64: string }): Promise<{ sealedBase64: string }>;
-  unsealPrivateKey?(options: { sealedBase64: string }): Promise<{ plaintextBase64: string }>;
+  startMeshService(options?: { sessionSeed?: string }): Promise<{ running: boolean }>;
+  stopMeshService(): Promise<{ running: boolean }>;
+  sendBleEncrypted(options: {
+    peerToken: string;
+    msgId: number;
+    dataB64: string;
+    resumeFromSeq?: number;
+  }): Promise<{ ok: boolean; sentLive?: boolean; queued?: boolean }>;
+  sendWifiDirectFile(options: {
+    peerToken: string;
+    transferId: string;
+    dataB64: string;
+    resumeOffset?: number;
+  }): Promise<{ ok: boolean; sentLive?: boolean; queued?: boolean }>;
+  sealPrivateKey(options: { plaintextBase64: string }): Promise<{ sealedBase64: string }>;
+  unsealPrivateKey(options: { sealedBase64: string }): Promise<{ plaintextBase64: string }>;
   requestBatteryExemption(): Promise<{ ignoring: boolean }>;
   moveToBackground(): Promise<void>;
   request(options: NativeRequestOptions): Promise<NativeResponse>;

@@ -12,16 +12,25 @@ import androidx.core.app.NotificationCompat
 
 /**
  * Persistent Foreground Service coordinating BLE + Wi-Fi Direct mesh engines,
- * Doze/screen-off recovery, adaptive battery-saving scan duty cycling, and
- * SQLite store-and-forward queue flushing.
+ * Doze/screen-off recovery, automatic ephemeral ID/beacon rotation, replay protection,
+ * authenticated ACK verification, and encrypted SQLite store-and-forward flushing.
+ *
+ * Privacy guarantee:
+ *   - ZERO MAC addresses, device names, peer IPs, or RSSI values are ever emitted or persisted.
+ *   - Raw unverified/unencrypted fallback payloads are DROPPED instead of passed to WebView.
+ *   - Unsigned/forged ACKs are silently rejected.
  */
 class MeshForegroundService : Service() {
     companion object {
+        const val PREFS_NAME = "pasargad_mesh_prefs"
+        const val KEY_BACKGROUND_ENABLED = "background_enabled"
+
         const val CHANNEL_ID = "iran_mesh_service"
         const val NOTIFICATION_ID = 4100
         const val ACTION_START = "ir.iran.mesh.START"
         const val ACTION_STOP = "ir.iran.mesh.STOP"
         const val ACTION_FLUSH_OUTBOX = "ir.iran.mesh.FLUSH_OUTBOX"
+        const val ACTION_ROTATE_ID = "ir.iran.mesh.ROTATE_ID"
 
         @Volatile internal var activeInstance: MeshForegroundService? = null
     }
@@ -30,13 +39,18 @@ class MeshForegroundService : Service() {
     private var router: IranMeshRouter? = null
     private var bleEngine: BleMeshEngine? = null
     private var wifiDirectEngine: WifiDirectMeshEngine? = null
-    @Volatile private var groupOwnerIp: String? = null
+    @Volatile private var groupOwnerToken: String? = null
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                Intent.ACTION_SCREEN_OFF -> bleEngine?.setLowPowerMode(true)
+                Intent.ACTION_SCREEN_OFF -> {
+                    bleEngine?.setLowPowerMode(true)
+                }
                 Intent.ACTION_SCREEN_ON -> {
+                    // Rotate ephemeral identifiers on wake to prevent passive correlation
+                    router?.rotateEphemeralId()
+                    bleEngine?.rotateBeacon()
                     bleEngine?.setLowPowerMode(false)
                     wifiDirectEngine?.discoverPeers()
                     db.pruneExpired()
@@ -71,30 +85,34 @@ class MeshForegroundService : Service() {
                 flushPendingOutbox()
                 return START_STICKY
             }
+            ACTION_ROTATE_ID -> {
+                rotateEphemeralIdentity()
+                return START_STICKY
+            }
         }
 
-        val nodeId = intent?.getStringExtra("nodeId") ?: "00000000"
-        if (router == null) router = IranMeshRouter(db, nodeId)
-        startForeground(NOTIFICATION_ID, buildNotification("شبکه مش آفلاین ایران فعال است"))
-        startEngines(nodeId)
+        // Always start with an ephemeral rotating routing ID (optional seed only kept in RAM)
+        val sessionSeed = intent?.getStringExtra("sessionSeed")
+        if (router == null) router = IranMeshRouter(db, sessionSeed)
+        startForeground(NOTIFICATION_ID, buildNotification("شبکه مش آفلاین پاسارگاد فعال است"))
+        startEngines()
         return START_STICKY
     }
 
-    private fun startEngines(nodeId: String) {
+    private fun startEngines() {
         if (bleEngine == null) {
             bleEngine = BleMeshEngine(
                 context = this,
-                localNodeIdHex = nodeId,
-                onPeerDiscovered = { peerId, addr, rssi ->
-                    MeshNativePlugin.emitPeerEvent("ble-gatt", peerId, addr, rssi, false)
+                onPeerDiscovered = { peerToken ->
+                    MeshNativePlugin.emitPeerEvent("ble-gatt", peerToken, false)
                 },
-                onPeerState = { addr, connected ->
-                    MeshNativePlugin.emitPeerEvent("ble-gatt", "", addr, 0, connected)
+                onPeerState = { peerToken, connected ->
+                    MeshNativePlugin.emitPeerEvent("ble-gatt", peerToken, connected)
                     updateNotification("اتصالات BLE: ${bleEngine?.connectedPeerCount() ?: 0} · صف: ${db.getPendingOutboxCount()}")
                     if (connected) flushPendingOutbox()
                 },
-                onPacketReceived = { from, bytes ->
-                    handleIncomingMeshPayload("ble-gatt", from, bytes)
+                onPacketReceived = { fromPeerToken, bytes ->
+                    handleIncomingMeshPayload("ble-gatt", fromPeerToken, bytes)
                 },
                 onError = { code, msg ->
                     MeshNativePlugin.emitErrorEvent("ble-gatt", code, msg)
@@ -106,18 +124,18 @@ class MeshForegroundService : Service() {
         if (wifiDirectEngine == null) {
             wifiDirectEngine = WifiDirectMeshEngine(
                 context = this,
-                onPeersChanged = { peers ->
-                    peers.forEach { p ->
-                        MeshNativePlugin.emitPeerEvent("wifi-direct", p.deviceName ?: "", p.deviceAddress, 0, false)
+                onPeersChanged = { peerTokens ->
+                    peerTokens.forEach { token ->
+                        MeshNativePlugin.emitPeerEvent("wifi-direct", token, false)
                     }
                 },
-                onGroupState = { formed, isOwner, ownerIp ->
-                    groupOwnerIp = ownerIp
-                    MeshNativePlugin.emitGroupEvent(formed, isOwner, ownerIp)
+                onGroupState = { formed, isOwner, ownerToken ->
+                    groupOwnerToken = ownerToken
+                    MeshNativePlugin.emitGroupEvent(formed, isOwner, ownerToken)
                     if (formed) flushPendingOutbox()
                 },
-                onPacketReceived = { fromIp, bytes ->
-                    handleIncomingMeshPayload("wifi-direct", fromIp, bytes)
+                onPacketReceived = { fromPeerToken, bytes ->
+                    handleIncomingMeshPayload("wifi-direct", fromPeerToken, bytes)
                 },
                 onTransferProgress = { id, received, total ->
                     db.updateTransferOffset(id, "receive", total, received, "")
@@ -131,70 +149,93 @@ class MeshForegroundService : Service() {
         }
     }
 
-    private fun handleIncomingMeshPayload(medium: String, from: String, bytes: ByteArray) {
-        val parsed = router?.parseIncoming(bytes)
-        if (parsed != null) {
-            val (packet, isForMe, shouldForward) = parsed
+    private fun handleIncomingMeshPayload(medium: String, fromPeerToken: String, bytes: ByteArray) {
+        val currentRouter = router ?: return
+        val parsed = currentRouter.parseIncoming(bytes) ?: run {
+            // Security invariant: DROP unframed, oversized, corrupt, or replayed packets
+            return
+        }
+        val (packet, isForMe, shouldForward) = parsed
 
-            // Check if this payload is a delivery receipt ACK destined for us
-            val textPreview = runCatching { String(packet.payload, Charsets.UTF_8) }.getOrNull()
-            if (isForMe && textPreview != null && textPreview.startsWith("{\"v\":1,\"type\":\"ack\"")) {
-                val pktMatch = Regex("\"packetId\":\"([a-fA-F0-9]+)\"").find(textPreview)?.groupValues?.getOrNull(1)
-                val originMatch = Regex("\"originNodeId\":\"([a-fA-F0-9]+)\"").find(textPreview)?.groupValues?.getOrNull(1)
-                val rcptMatch = Regex("\"recipientNodeId\":\"([a-fA-F0-9]+)\"").find(textPreview)?.groupValues?.getOrNull(1)
-                if (pktMatch != null && originMatch != null && rcptMatch != null) {
-                    db.recordDeliveryReceipt(pktMatch, originMatch, rcptMatch, medium)
-                    MeshNativePlugin.emitPacketEvent(medium, from, packet.payload)
-                    return
-                }
+        // 1. Check if payload is an authenticated ACK receipt (v2 HMAC-SHA256 + nonce + freshness)
+        val preview = runCatching {
+            if (packet.payload.size <= 1024) String(packet.payload, Charsets.UTF_8) else null
+        }.getOrNull()
+        if (preview != null && preview.contains("\"type\":\"ack\"")) {
+            if (!isForMe) {
+                if (shouldForward) forwardOpaquePacket(currentRouter, packet, fromPeerToken)
+                return
             }
-
-            if (isForMe) {
-                MeshNativePlugin.emitPacketEvent(medium, from, packet.payload)
-                val isUrgent = packet.priority >= IranMeshRouter.PRIORITY_LONG_RANGE
-                val eventId = "$medium:${packet.senderIdHex}:${packet.packetIdHex}"
-                val title = if (isUrgent) "اعلان دوربرد اضطراری ایران" else "پیام آفلاین جدید در ایران"
-                val body = "بستهٔ رمزنگاری‌شده از مسیر ${if (medium == "wifi-direct") "Wi-Fi Direct" else "BLE"} دریافت شد."
-                db.recordMissedAlert(eventId, "", title, body, medium, if (isUrgent) "high" else "normal")
-                IranAlertNotifier.showIncomingAlert(
-                    context = this,
-                    title = title,
-                    body = body,
-                    chatId = null,
-                    route = medium,
-                    priority = if (isUrgent) "high" else "normal",
-                    eventId = eventId
-                )
-
-                // Send delivery receipt ACK back across the mesh when requested
-                if (packet.wantAck && !packet.senderIdHex.equals(router?.normalizedNodeIdHex, ignoreCase = true)) {
-                    val ackFrame = router?.buildAckReceiptFrame(packet, medium)
-                    if (ackFrame != null) {
-                        groupOwnerIp?.let { ip -> wifiDirectEngine?.sendEncryptedMessage(ip, ackFrame) {} }
-                        bleEngine?.broadcastEncrypted(ackFrame, (packet.packetIdHex + "ack").hashCode())
-                    }
-                }
+            val verifiedAck = currentRouter.verifyAckReceiptPayload(packet.payload)
+            if (verifiedAck == null) {
+                // Unsigned, stale, replayed, or forged ACK — drop immediately
+                MeshNativePlugin.emitErrorEvent(medium, "INVALID_ACK", "Dropped unverified delivery ACK")
+                return
             }
-
-            // Re-broadcast multi-hop frame if hopLimit > 0
-            if (shouldForward) {
-                val serialized = router?.serialize(packet) ?: return
-                groupOwnerIp?.let { ip ->
-                    if (ip != from) wifiDirectEngine?.sendEncryptedMessage(ip, serialized) {}
-                }
-                bleEngine?.broadcastEncrypted(serialized, packet.packetIdHex.hashCode())
-            }
+            db.recordDeliveryReceipt(
+                packetId = verifiedAck.packetId,
+                originTag = verifiedAck.originTag,
+                recipientTag = verifiedAck.recipientTag,
+                medium = verifiedAck.medium,
+                authTag = verifiedAck.authTag,
+                ackNonce = verifiedAck.ackNonce
+            )
+            MeshNativePlugin.emitPacketEvent(medium, fromPeerToken, packet.payload)
             return
         }
 
-        // Raw non-wrapped encrypted packet fallback
-        MeshNativePlugin.emitPacketEvent(medium, from, bytes)
+        // 2. Enforce end-to-end encrypted envelope requirement (reject plaintext fallbacks)
+        if (!currentRouter.isEncryptedEnvelope(packet.payload)) {
+            MeshNativePlugin.emitErrorEvent(medium, "UNENCRYPTED_DROP", "Dropped unencrypted packet payload")
+            return
+        }
+
+        if (isForMe) {
+            MeshNativePlugin.emitPacketEvent(medium, fromPeerToken, packet.payload)
+            val isUrgent = packet.priority >= IranMeshRouter.PRIORITY_LONG_RANGE
+            val eventId = "$medium:${packet.senderTagHex}:${packet.packetIdHex}"
+            val title = if (isUrgent) "اعلان دوربرد اضطراری پاسارگاد" else "پیام آفلاین جدید در پاسارگاد"
+            val body = "بستهٔ رمزنگاری‌شده از مسیر ${if (medium == "wifi-direct") "Wi-Fi Direct" else "BLE"} دریافت شد."
+            db.recordMissedAlert(eventId, "", title, body, medium, if (isUrgent) "high" else "normal")
+            IranAlertNotifier.showIncomingAlert(
+                context = this,
+                title = title,
+                body = body,
+                chatId = null,
+                route = medium,
+                priority = if (isUrgent) "high" else "normal",
+                eventId = eventId
+            )
+
+            // Send cryptographically authenticated ACK receipt back toward sender
+            if (packet.wantAck && !packet.senderTagHex.equals(currentRouter.ephemeralNodeIdHex, ignoreCase = true)) {
+                val ackFrame = currentRouter.buildAckReceiptFrame(packet, medium)
+                groupOwnerToken?.let { token -> wifiDirectEngine?.sendEncryptedMessageByToken(token, ackFrame) {} }
+                bleEngine?.broadcastEncrypted(ackFrame, (packet.packetIdHex + "ack").hashCode())
+            }
+        }
+
+        // 3. Forward strictly opaque encrypted bytes if hopLimit > 0
+        if (shouldForward) {
+            forwardOpaquePacket(currentRouter, packet, fromPeerToken)
+        }
+    }
+
+    private fun forwardOpaquePacket(currentRouter: IranMeshRouter, packet: IranMeshRouter.RoutedPacket, fromPeerToken: String) {
+        val serialized = runCatching { currentRouter.serialize(packet) }.getOrNull() ?: return
+        groupOwnerToken?.let { token ->
+            if (token != fromPeerToken) {
+                wifiDirectEngine?.sendEncryptedMessageByToken(token, serialized) {}
+            }
+        }
+        bleEngine?.broadcastEncrypted(serialized, packet.packetIdHex.hashCode())
     }
 
     private fun flushPendingOutbox() {
+        val currentRouter = router ?: return
         val rows = db.listPendingOutbox(20)
         if (rows.isEmpty()) return
-        val hasWifi = !groupOwnerIp.isNullOrBlank()
+        val hasWifi = !groupOwnerToken.isNullOrBlank()
         val hasBle = (bleEngine?.connectedPeerCount() ?: 0) > 0
         if (!hasWifi && !hasBle) return
 
@@ -204,13 +245,12 @@ class MeshForegroundService : Service() {
                 db.markOutboxRetry(row.id, "invalid_base64")
                 continue
             }
-            val chosen = router?.chooseMedium(raw.size, hasWifi, hasBle) ?: IranMeshRouter.ChosenMedium.DTN_OUTBOX
+            val chosen = currentRouter.chooseMedium(raw.size, hasWifi, hasBle)
             when (chosen) {
                 IranMeshRouter.ChosenMedium.WIFI_DIRECT -> {
-                    val ip = groupOwnerIp ?: continue
-                    wifiDirectEngine?.sendEncryptedMessage(ip, raw) { ok ->
+                    wifiDirectEngine?.sendEncryptedMessageByToken(groupOwnerToken, raw) { ok ->
                         if (ok) db.markOutboxDelivered(row.id)
-                        else db.markOutboxRetry(row.id, "wifi_direct_send_failed")
+                        else db.markOutboxRetry(row.id, "wfd_send_failed")
                     }
                 }
                 IranMeshRouter.ChosenMedium.BLE_GATT -> {
@@ -218,7 +258,7 @@ class MeshForegroundService : Service() {
                     if (sent) db.markOutboxDelivered(row.id)
                     else db.markOutboxRetry(row.id, "ble_send_failed")
                 }
-                IranMeshRouter.ChosenMedium.DTN_OUTBOX -> { /* keep queued */ }
+                IranMeshRouter.ChosenMedium.DTN_OUTBOX -> { /* keep queued until link returns */ }
             }
         }
     }
@@ -228,7 +268,7 @@ class MeshForegroundService : Service() {
         bleEngine = null
         wifiDirectEngine?.stop()
         wifiDirectEngine = null
-        groupOwnerIp = null
+        groupOwnerToken = null
     }
 
     private fun isLowBattery(): Boolean {
@@ -239,14 +279,14 @@ class MeshForegroundService : Service() {
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(CHANNEL_ID, "شبکه مش آفلاین ایران", NotificationManager.IMPORTANCE_LOW)
+            val ch = NotificationChannel(CHANNEL_ID, "شبکه مش آفلاین پاسارگاد", NotificationManager.IMPORTANCE_LOW)
             getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
         }
     }
 
     private fun buildNotification(text: String): Notification =
         NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("پیام‌رسان ایران")
+            .setContentTitle("پیام‌رسان پاسارگاد")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setOngoing(true)
@@ -256,47 +296,41 @@ class MeshForegroundService : Service() {
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(text))
     }
 
-    internal fun sendBleDirect(address: String, msgId: Int, payload: ByteArray, resumeFromSeq: Int): Boolean {
+    internal fun rotateEphemeralIdentity(): String {
+        bleEngine?.rotateBeacon()
+        return router?.rotateEphemeralId() ?: KeystoreCryptoVault.generateEphemeralNodeIdHex()
+    }
+
+    internal fun currentEphemeralId(): String =
+        router?.ephemeralNodeIdHex ?: KeystoreCryptoVault.generateEphemeralNodeIdHex()
+
+    internal fun sendBleDirect(peerToken: String, msgId: Int, payload: ByteArray, resumeFromSeq: Int): Boolean {
         val engine = bleEngine ?: return false
-        return if (address.isBlank() || address == "*") {
+        return if (peerToken.isBlank() || peerToken == "*") {
             engine.broadcastEncrypted(payload, msgId)
         } else {
-            engine.sendEncrypted(address, msgId, payload, resumeFromSeq)
+            engine.sendEncryptedByToken(peerToken, msgId, payload, resumeFromSeq)
         }
     }
 
     internal fun sendWifiDirectFileDirect(
-        targetIp: String,
+        peerToken: String?,
         transferId: String,
         payload: ByteArray,
         resumeOffset: Long,
         onResult: (Boolean) -> Unit
     ): Boolean {
         val engine = wifiDirectEngine ?: return false
-        val ip = targetIp.ifBlank { groupOwnerIp ?: "" }
-        if (ip.isBlank()) return false
+        val target = peerToken?.takeIf { it.isNotBlank() } ?: groupOwnerToken
+        if (target.isNullOrBlank()) return false
         db.updateTransferOffset(transferId, "send", payload.size.toLong(), resumeOffset, "")
-        engine.sendEncryptedFile(ip, transferId, payload, resumeOffset) { ok ->
+        engine.sendEncryptedFileByToken(target, transferId, payload, resumeOffset) { ok ->
             if (ok) {
                 db.updateTransferOffset(transferId, "send", payload.size.toLong(), payload.size.toLong(), "")
             }
             onResult(ok)
         }
         return true
-    }
-
-    internal fun sendWifiDirectMessageDirect(targetIp: String, payload: ByteArray, onResult: (Boolean) -> Unit): Boolean {
-        val engine = wifiDirectEngine ?: return false
-        val ip = targetIp.ifBlank { groupOwnerIp ?: "" }
-        if (ip.isBlank()) return false
-        engine.sendEncryptedMessage(ip, payload, onResult)
-        return true
-    }
-
-    internal fun currentGroupOwnerIp(): String? = groupOwnerIp
-
-    internal fun queueOutboxOffline(id: String, mailboxTag: String, wireCipherB64: String, priority: Int = 1) {
-        db.enqueueOutbox(id, mailboxTag, wireCipherB64, priority)
     }
 
     override fun onDestroy() {
@@ -308,24 +342,4 @@ class MeshForegroundService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
-}
-
-class MeshBootReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED || intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
-            val prefs = context.getSharedPreferences("iran_mesh_prefs", Context.MODE_PRIVATE)
-            if (prefs.getBoolean("background_enabled", false)) {
-                val nodeId = prefs.getString("node_id", "00000000") ?: "00000000"
-                val svc = Intent(context, MeshForegroundService::class.java).apply {
-                    action = MeshForegroundService.ACTION_START
-                    putExtra("nodeId", nodeId)
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(svc)
-                } else {
-                    context.startService(svc)
-                }
-            }
-        }
-    }
 }

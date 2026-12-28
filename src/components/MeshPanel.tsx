@@ -304,7 +304,7 @@ export function MeshPanel({
                     style={{ color: bluetoothStatus?.connected ? 'var(--tg-green)' : 'var(--tg-text-secondary)' }}
                   >
                     {bluetoothStatus?.connected
-                      ? `متصل (${bluetoothStatus.deviceName || 'BLE'})`
+                      ? 'متصل (شناسه موقت BLE)'
                       : bluetoothStatus?.connecting
                       ? 'در حال اتصال…'
                       : bluetoothStatus?.supported
@@ -922,7 +922,7 @@ export function MeshPanel({
                 </div>
 
                 <div className="p-2.5 rounded-xl border text-[10.5px] leading-relaxed" style={{ borderColor: 'var(--tg-border)', color: 'var(--tg-text-secondary)' }}>
-                  ماژول‌های بومی Kotlin در مسیر <code>android-native/</code> شامل <code>IranAlertNotifier.kt</code> (اعلان WakeLock + سه کانال)، <code>IranMeshRouter.kt</code> (مسیریاب چندمرحله‌ای)، <code>BleMeshEngine.kt</code> و <code>WifiDirectMeshEngine.kt</code> آمادهٔ کامپایل APK هستند.
+                  ماژول‌های بومی Kotlin در مسیر <code>android-native/</code> با شناسه‌های موقت چرخشی، حذف MAC/نام دستگاه/RSSI، پایگاه‌داده رمزنگاری‌شده با Keystore، محافظت در برابر Replay و رسید تحویل احرازشده (HMAC-SHA256) آمادهٔ ساخت APK در Android Studio هستند. مشخصات کامل پروتکل در <code>docs/MESH_PROTOCOL_SPEC.md</code> قرار دارد.
                 </div>
               </div>
             );
