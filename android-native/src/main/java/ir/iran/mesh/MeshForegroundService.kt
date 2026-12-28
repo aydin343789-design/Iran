@@ -22,6 +22,8 @@ class MeshForegroundService : Service() {
         const val ACTION_START = "ir.iran.mesh.START"
         const val ACTION_STOP = "ir.iran.mesh.STOP"
         const val ACTION_FLUSH_OUTBOX = "ir.iran.mesh.FLUSH_OUTBOX"
+
+        @Volatile internal var activeInstance: MeshForegroundService? = null
     }
 
     private lateinit var db: MeshDatabase
@@ -46,6 +48,7 @@ class MeshForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         db = MeshDatabase(this)
         createChannel()
         IranAlertNotifier.ensureChannels(this)
@@ -253,7 +256,51 @@ class MeshForegroundService : Service() {
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(text))
     }
 
+    internal fun sendBleDirect(address: String, msgId: Int, payload: ByteArray, resumeFromSeq: Int): Boolean {
+        val engine = bleEngine ?: return false
+        return if (address.isBlank() || address == "*") {
+            engine.broadcastEncrypted(payload, msgId)
+        } else {
+            engine.sendEncrypted(address, msgId, payload, resumeFromSeq)
+        }
+    }
+
+    internal fun sendWifiDirectFileDirect(
+        targetIp: String,
+        transferId: String,
+        payload: ByteArray,
+        resumeOffset: Long,
+        onResult: (Boolean) -> Unit
+    ): Boolean {
+        val engine = wifiDirectEngine ?: return false
+        val ip = targetIp.ifBlank { groupOwnerIp ?: "" }
+        if (ip.isBlank()) return false
+        db.updateTransferOffset(transferId, "send", payload.size.toLong(), resumeOffset, "")
+        engine.sendEncryptedFile(ip, transferId, payload, resumeOffset) { ok ->
+            if (ok) {
+                db.updateTransferOffset(transferId, "send", payload.size.toLong(), payload.size.toLong(), "")
+            }
+            onResult(ok)
+        }
+        return true
+    }
+
+    internal fun sendWifiDirectMessageDirect(targetIp: String, payload: ByteArray, onResult: (Boolean) -> Unit): Boolean {
+        val engine = wifiDirectEngine ?: return false
+        val ip = targetIp.ifBlank { groupOwnerIp ?: "" }
+        if (ip.isBlank()) return false
+        engine.sendEncryptedMessage(ip, payload, onResult)
+        return true
+    }
+
+    internal fun currentGroupOwnerIp(): String? = groupOwnerIp
+
+    internal fun queueOutboxOffline(id: String, mailboxTag: String, wireCipherB64: String, priority: Int = 1) {
+        db.enqueueOutbox(id, mailboxTag, wireCipherB64, priority)
+    }
+
     override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
         stopEngines()
         runCatching { unregisterReceiver(screenReceiver) }
         db.close()

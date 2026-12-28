@@ -543,11 +543,15 @@ export function App() {
   }, []);
 
   // Select initial chat on desktop
+  const hasState = Boolean(state);
+  const firstChatId = state?.chats[0]?.id;
+  const chatsCount = state?.chats.length || 0;
   useEffect(() => {
-    if (state && (!activeChatId || !state.chats.some((c) => c.id === activeChatId)) && state.chats.length) {
-      setActiveChatId(state.chats[0].id);
+    const cur = stateRef.current;
+    if (cur && (!activeChatId || !cur.chats.some((c) => c.id === activeChatId)) && cur.chats.length) {
+      setActiveChatId(cur.chats[0].id);
     }
-  }, [state, activeChatId]);
+  }, [hasState, firstChatId, chatsCount, activeChatId]);
 
   // Apply theme & wallpaper
   useEffect(() => {
@@ -730,6 +734,8 @@ export function App() {
       const dataUrl = await avatarToDataUrl(channel.avatarUrl || '', channel.fallbackAvatarUrl);
       const cur = stateRef.current;
       if (!dataUrl || !cur) continue;
+      const existing = cur.chats.find((c) => c.id === id);
+      if (!existing || existing.avatarUrl === dataUrl) continue;
       const next = { ...cur, chats: cur.chats.map((c) => (c.id === id ? { ...c, avatarUrl: dataUrl } : c)) };
       stateRef.current = next;
       setState(next);
@@ -745,8 +751,10 @@ export function App() {
       : current.chats.map((c) => c.connectChannelId).filter((id): id is string => Boolean(id));
     const allowedSet = new Set([...baseAllowed, ...(extraAllowed || [])]);
     const next = mergeConnectSnapshot(current, channels, posts, allowedSet);
-    stateRef.current = next;
-    setState(next);
+    if (next !== current) {
+      stateRef.current = next;
+      setState(next);
+    }
     void hydrateAvatars(channels.filter((ch) => allowedSet.has(ch.id)));
   }, [hydrateAvatars]);
 
@@ -761,8 +769,10 @@ export function App() {
       const cached = readConnectSnapshot();
       if (cached) {
         const next = mergeConnectSnapshot(current, cached.channels, cached.posts);
-        stateRef.current = next;
-        setState(next);
+        if (next !== current) {
+          stateRef.current = next;
+          setState(next);
+        }
       }
     }
 
@@ -2812,16 +2822,24 @@ export function App() {
         notifySubscribers: true,
         publicDirectory: true,
       },
-      estimatedSubscribers: (invite.estimatedSubscribers || 1) + 1,
+      estimatedSubscribers: invite.estimatedSubscribers || 1,
+      isSubscribed: false,
       unreadCount: 0,
       lastMessageAt: Date.now(),
     };
-    setState((prev) =>
-      prev ? { ...prev, chats: [chat, ...prev.chats], messages: { ...prev.messages, [chat.id]: [] } } : prev
-    );
+    setState((prev) => {
+      if (!prev) return prev;
+      const removedChatIds = (prev.removedChatIds || []).filter((id) => id !== chat.id);
+      return {
+        ...prev,
+        chats: [chat, ...prev.chats],
+        messages: { ...prev.messages, [chat.id]: [] },
+        removedChatIds,
+      };
+    });
     setAddContactOpen(false);
     selectChat(chat.id);
-    notify(`عضو کانال «${invite.title}» شدید.`);
+    notify(`کانال «${invite.title}» باز شد؛ برای عضویت دکمهٔ «مشترک شدن در کانال» را بزنید.`);
     window.setTimeout(() => syncRelay(false), 150);
   };
 
@@ -3017,6 +3035,7 @@ export function App() {
   const dismissReport = useCallback((sig: string) => setCyrusReports((prev) => prev.filter((r) => r.sig !== sig)), []);
 
   // One local chat per platform bot, kept inside the encrypted vault like other chats.
+  const removedChatCount = state?.removedChatIds?.length || 0;
   useEffect(() => {
     const current = stateRef.current;
     if (!current?.identity || locked) return;
@@ -3025,7 +3044,7 @@ export function App() {
       stateRef.current = next;
       setState(next);
     }
-  }, [locked, state?.identity?.id, state?.chats]);
+  }, [locked, state?.identity?.id, chatsCount, removedChatCount]);
 
   // Direct getUpdates polling; no bridge server and no shared cross-platform chat.
   useEffect(() => {
@@ -3105,17 +3124,25 @@ export function App() {
 
   // Pull channel packets missed while MQTT was unavailable. Each packet is still
   // verified by ingest/verifyChannelPost before it can enter the local state.
+  const subscribedChannelIdsKey = useMemo(() => {
+    if (!state?.chats) return '';
+    return state.chats
+      .filter((chat) => chat.kind === 'channel' && chat.channelId)
+      .map((chat) => chat.channelId!)
+      .sort()
+      .join('|');
+  }, [state?.chats]);
+
   useEffect(() => {
-    if (!state?.identity || !navigator.onLine || locked) return;
-    const channels = state.chats.filter((chat) => chat.kind === 'channel' && chat.channelId);
-    if (!channels.length) return;
-    const { url } = resolveCloud(state.settings || { cloudUrl: '', vapidKey: '' });
+    if (!state?.identity?.id || !navigator.onLine || locked || !subscribedChannelIdsKey) return;
+    const channelIds = subscribedChannelIdsKey.split('|').filter(Boolean);
+    const { url } = resolveCloud(stateRef.current?.settings || { cloudUrl: '', vapidKey: '' });
     if (!url) return;
     let cancelled = false;
     const sync = async () => {
-      for (const chat of channels) {
-        if (cancelled || !chat.channelId) continue;
-        const messages = await cloudListChannelMessages(url, chat.channelId, 100);
+      for (const channelId of channelIds) {
+        if (cancelled) return;
+        const messages = await cloudListChannelMessages(url, channelId, 100);
         if (cancelled) return;
         for (const message of [...messages].reverse()) ingest(message.wire, 'relay'); // oldest first
       }
@@ -3123,7 +3150,7 @@ export function App() {
     void sync();
     const timer = window.setInterval(() => void sync(), 45_000);
     return () => { cancelled = true; window.clearInterval(timer); };
-  }, [ingest, locked, state?.identity, state?.chats, state?.settings?.cloudUrl]);
+  }, [ingest, locked, state?.identity?.id, subscribedChannelIdsKey, state?.settings?.cloudUrl]);
 
   const closeRouteLog = useCallback(() => setRouteLogOpen(false), []);
   const closeSecurity = useCallback(() => setSecurityOpen(false), []);
@@ -3226,18 +3253,20 @@ export function App() {
       const targetContact = prev.contacts.find((c) => c.id === contactId);
       const messages = { ...prev.messages };
       delete messages[dmChatId];
+      const removedChatIds = Array.from(new Set([...(prev.removedChatIds || []), dmChatId]));
       const next = {
         ...prev,
         contacts: prev.contacts.filter((c) => c.id !== contactId),
         chats: prev.chats.filter((c) => c.id !== dmChatId && c.contactId !== contactId),
         messages,
+        removedChatIds,
       };
       stateRef.current = next;
       if (targetContact) notify(`مخاطب «${targetContact.displayName}» حذف شد.`);
       return next;
     });
     if (activeChatId === dmChatId) {
-      setActiveChatId('');
+      setActiveChatId(null);
       setMobileShowChat(false);
     }
   }, [activeChatId, notify]);
@@ -3284,6 +3313,43 @@ export function App() {
     notify(subscribe ? `در کانال «${chat.title}» مشترک شدید.` : `اشتراک کانال «${chat.title}» لغو شد.`);
   }, [notify]);
 
+  const handleDeleteChat = useCallback((cid: string) => {
+    if (PROTECTED_CHAT_IDS.includes(cid)) {
+      notify('این کانال رسمی قابل حذف نیست؛ فقط می‌توانید اشتراک آن را لغو کنید.');
+      return;
+    }
+    const cur = stateRef.current;
+    const target = cur?.chats.find((c) => c.id === cid);
+    if (target && target.kind === 'channel' && !target.isOwner && !target.connectChannelId && target.isSubscribed !== false && cur?.identity) {
+      const channelId = target.channelId || target.id;
+      const myPub = cur.identity.ed25519Public;
+      const signed = signChannelSubscription(cur.identity, channelId, false);
+      relayRef.current?.publish(`gereh/v2/chsub/${channelId}/${myPub}`, JSON.stringify(signed), true);
+      void submitChannelSubscriptionRemote(cur.identity, channelId, false);
+    }
+    let nextActiveId: string | null = null;
+    setState((prev) => {
+      if (!prev) return prev;
+      const messages = { ...prev.messages };
+      delete messages[cid];
+      const remainingChats = prev.chats.filter((c) => c.id !== cid);
+      nextActiveId = remainingChats[0]?.id || null;
+      const removedChatIds = Array.from(new Set([...(prev.removedChatIds || []), cid]));
+      const next = { ...prev, chats: remainingChats, messages, removedChatIds };
+      stateRef.current = next;
+      return next;
+    });
+    setActiveChatId((current) => (current === cid ? nextActiveId : current));
+    setMobileShowChat(false);
+    if (target?.kind === 'channel') {
+      notify(target.isOwner ? `کانال «${target.title}» حذف شد.` : `از کانال «${target.title}» خارج شدید.`);
+    } else if (target?.kind === 'group') {
+      notify(target.isOwner ? `گروه «${target.title}» حذف شد.` : `از گروه «${target.title}» خارج شدید.`);
+    } else {
+      notify('گفتگو از فهرست پیام‌ها حذف شد.');
+    }
+  }, [notify]);
+
   // Refresh real subscriber count from persistent relay when opening a channel
   useEffect(() => {
     if (!activeChatId || !browserOnline) return;
@@ -3295,13 +3361,15 @@ export function App() {
       if (cancelled || !data) return;
       setState((prev) => {
         if (!prev) return prev;
-        return {
-          ...prev,
-          chats: prev.chats.map((c) => {
-            if (c.id !== activeChatId) return c;
-            return { ...c, estimatedSubscribers: Math.max(data.count, c.subscriberKeys?.length || 0) };
-          }),
-        };
+        let changed = false;
+        const chats = prev.chats.map((c) => {
+          if (c.id !== activeChatId) return c;
+          const nextCount = Math.max(data.count, c.subscriberKeys?.length || 0);
+          if (c.estimatedSubscribers === nextCount) return c;
+          changed = true;
+          return { ...c, estimatedSubscribers: nextCount };
+        });
+        return changed ? { ...prev, chats } : prev;
       });
     });
     return () => { cancelled = true; };
@@ -3605,25 +3673,7 @@ export function App() {
           duplicateTabDetected={dupDetected}
           isolatedMode={isolatedMode}
           onSelectChat={selectChat}
-          onDeleteChat={(cid) => {
-            if (PROTECTED_CHAT_IDS.includes(cid)) {
-              notify('این کانال رسمی ایران قابل حذف نیست.');
-              return;
-            }
-            setState((prev) => {
-              if (!prev) return prev;
-              const messages = { ...prev.messages };
-              delete messages[cid];
-              const removedChatIds = Array.from(new Set([...(prev.removedChatIds || []), cid]));
-              return { ...prev, chats: prev.chats.filter((c) => c.id !== cid), messages, removedChatIds };
-            });
-            setActiveChatId((current) => {
-              if (current !== cid) return current;
-              return state.chats.find((c) => c.id !== cid)?.id || null;
-            });
-            setMobileShowChat(false);
-            notify('گفتگو از فهرست پیام‌ها حذف شد.');
-          }}
+          onDeleteChat={handleDeleteChat}
           onOpenDrawer={() => setDrawerOpen(true)}
           onOpenAddContact={() => {
             setAddContactTab('code');
@@ -3763,6 +3813,7 @@ export function App() {
           onClearHistory={(cid) =>
             setState((prev) => (prev ? { ...prev, messages: { ...prev.messages, [cid]: [] } } : prev))
           }
+          onDeleteChat={handleDeleteChat}
           onPreviewImage={(media, caption) => setLightbox({ media, caption })}
           onJoinInvite={(raw) => {
             void joinByPayload(raw);
@@ -3904,21 +3955,7 @@ export function App() {
             });
             if (target) notify(`دسترسی مدیریت ${target.displayName} به‌روزرسانی شد.`);
           }}
-          onDeleteChat={(cid) => {
-            if (PROTECTED_CHAT_IDS.includes(cid)) {
-              notify('این کانال رسمی ایران قابل حذف نیست.');
-              return;
-            }
-            setState((prev) => {
-              if (!prev) return prev;
-              const messages = { ...prev.messages };
-              delete messages[cid];
-              const removedChatIds = Array.from(new Set([...(prev.removedChatIds || []), cid]));
-              return { ...prev, chats: prev.chats.filter((c) => c.id !== cid), messages, removedChatIds };
-            });
-            setActiveChatId(state.chats.find((c) => c.id !== cid)?.id || null);
-            notify('گفتگو حذف شد.');
-          }}
+          onDeleteChat={handleDeleteChat}
           contactInvites={(activeChat ? state.messages[activeChat.id] || [] : [])
             .map((m) => m.invite)
             .filter((x): x is NonNullable<typeof x> => Boolean(x))}

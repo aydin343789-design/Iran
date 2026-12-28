@@ -209,18 +209,40 @@ export function mergeConnectSnapshot(
   const activeConnectIds = new Set(channels.map((channel) => channel.id));
   const messages: GerehAppState['messages'] = { ...state.messages };
 
+  let changed = false;
   const chats = state.chats
-    .filter((chat) => !chat.connectChannelId || activeConnectIds.has(chat.connectChannelId))
+    .filter((chat) => {
+      const keep = !chat.connectChannelId || activeConnectIds.has(chat.connectChannelId);
+      if (!keep) changed = true;
+      return keep;
+    })
     .map((chat) => {
       if (!chat.connectChannelId) return chat;
       const channel = channelById.get(chat.connectChannelId);
       if (!channel) return chat;
+      let nextChat: Chat;
       if (!Object.prototype.hasOwnProperty.call(postsByChannel, channel.id)) {
-        return connectChannelToChat(channel, chat, chat.lastMessageAt);
+        nextChat = connectChannelToChat(channel, chat, chat.lastMessageAt);
+      } else {
+        const prevList = messages[chat.id] || [];
+        const incoming = keepReactions(trimmed(connectPostsToMessages(channel, postsByChannel[channel.id] || [])), prevList);
+        if (incoming.length !== prevList.length || incoming.some((m, i) => m.id !== prevList[i]?.id || m.text !== prevList[i]?.text)) {
+          messages[chat.id] = incoming;
+          changed = true;
+        }
+        nextChat = connectChannelToChat(channel, chat, latestTime(incoming) || chat.lastMessageAt);
       }
-      const incoming = keepReactions(trimmed(connectPostsToMessages(channel, postsByChannel[channel.id] || [])), messages[chat.id] || []);
-      messages[chat.id] = incoming;
-      return connectChannelToChat(channel, chat, latestTime(incoming) || chat.lastMessageAt);
+      if (
+        nextChat.title !== chat.title ||
+        nextChat.description !== chat.description ||
+        nextChat.avatarUrl !== chat.avatarUrl ||
+        nextChat.estimatedSubscribers !== chat.estimatedSubscribers ||
+        nextChat.lastMessageAt !== chat.lastMessageAt
+      ) {
+        changed = true;
+        return nextChat;
+      }
+      return chat;
     });
 
   const existingConnectIds = new Set(chats.map((chat) => chat.connectChannelId).filter(Boolean));
@@ -230,12 +252,16 @@ export function mergeConnectSnapshot(
     const incoming = trimmed(connectPostsToMessages(channel, postsByChannel[channel.id] || []));
     messages[id] = incoming;
     chats.push(connectChannelToChat(channel, undefined, latestTime(incoming) || channel.lastSyncAt));
+    changed = true;
   }
 
   for (const key of Object.keys(messages)) {
-    if (key.startsWith('connect-') && !chats.some((chat) => chat.id === key)) delete messages[key];
+    if (key.startsWith('connect-') && !chats.some((chat) => chat.id === key)) {
+      delete messages[key];
+      changed = true;
+    }
   }
-  return { ...state, chats, messages };
+  return changed ? { ...state, chats, messages } : state;
 }
 
 /** Refresh a channel's posts with clean formatting & updated media while honoring MESSAGE_CAP. */

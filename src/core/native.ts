@@ -84,8 +84,8 @@ interface PasargadNativeApi {
   stopKeepAlive(): Promise<{ running: boolean }>;
   startMeshService?(options: { nodeId: string }): Promise<{ running: boolean }>;
   stopMeshService?(): Promise<{ running: boolean }>;
-  sendBleEncrypted?(options: { address: string; msgId: number; dataB64: string; resumeFromSeq?: number }): Promise<{ ok: boolean }>;
-  sendWifiDirectFile?(options: { targetIp: string; transferId: string; dataB64: string; resumeOffset?: number }): Promise<{ ok: boolean }>;
+  sendBleEncrypted?(options: { address: string; msgId: number; dataB64: string; resumeFromSeq?: number }): Promise<{ ok: boolean; sentLive?: boolean; queued?: boolean }>;
+  sendWifiDirectFile?(options: { targetIp: string; transferId: string; dataB64: string; resumeOffset?: number }): Promise<{ ok: boolean; sentLive?: boolean; queued?: boolean }>;
   sealPrivateKey?(options: { plaintextBase64: string }): Promise<{ sealedBase64: string }>;
   unsealPrivateKey?(options: { sealedBase64: string }): Promise<{ plaintextBase64: string }>;
   requestBatteryExemption(): Promise<{ ignoring: boolean }>;

@@ -39,6 +39,8 @@ import {
   MESH_HEADER_BYTES,
   MeshFloodRouter,
   nodeIdToUint32,
+  padMeshPayload,
+  unpadMeshPayload,
   verifyDeliveryReceipt,
 } from './meshRouter';
 import { readCyrusEngagement } from './cyrus';
@@ -1534,6 +1536,38 @@ export function runAllSecurityTests(): SecurityTestResult[] {
         `شناسه‌های یکتا: A=${nodeA} · B=${nodeB} · C=${nodeC}`,
         `تصمیم B: ${hopB.action} (تکرار: ${dupB.action}) · رمزگشایی C: ${decryptedOk ? 'موفق' : 'ناموفق'}`,
         `رسید تحویل C→B→A: ${ackValid ? 'تأیید شد' : 'ناموفق'} · رد رسید جعلی: ${fakeAckRejected ? 'بله' : 'خیر'}`,
+      ],
+    });
+  }
+
+  // Test 27: Constant-Bucket Wire Payload Padding (Metadata Length Privacy)
+  {
+    const t0 = performance.now();
+    const shortMsg = utf8ToBytes('hi');
+    const medMsg = utf8ToBytes('پیام تستی با طول متوسط برای بررسی پنهان‌سازی اندازه بسته در شبکه مش');
+    const paddedShort = padMeshPayload(shortMsg);
+    const paddedMed = padMeshPayload(medMsg);
+    const unpaddedShort = unpadMeshPayload(paddedShort);
+    const unpaddedMed = unpadMeshPayload(paddedMed);
+    const corruptedLen = new Uint8Array([0x00, 0x01, 0x00, 0x00, 1, 2, 3]);
+    const rejectedBad = unpadMeshPayload(corruptedLen) === null;
+    const passed =
+      paddedShort.length === 256 &&
+      paddedMed.length === 256 &&
+      paddedShort.length === paddedMed.length &&
+      Boolean(unpaddedShort && bytesToUtf8(unpaddedShort) === 'hi') &&
+      Boolean(unpaddedMed && bytesToUtf8(unpaddedMed) === bytesToUtf8(medMsg)) &&
+      rejectedBad;
+    results.push({
+      id: 'mesh-constant-bucket-padding',
+      stage: 'مرحله ۲۵ · حریم خصوصی متادیتا',
+      title: 'هم‌اندازه‌سازی بسته‌های مش (Constant-Bucket Padding)',
+      description: 'پیام‌های کوتاه و متوسط روی سیم دقیقاً هم‌اندازه (۲۵۶ بایت با پرکننده تصادفی) می‌شوند تا طول متن لو نرود.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `طول پس از پدینگ: پیام کوتاه=${paddedShort.length}B · پیام متوسط=${paddedMed.length}B`,
+        `بازیابی دقیق متن و رد طول نامعتبر: ${rejectedBad ? 'موفق' : 'ناموفق'}`,
       ],
     });
   }

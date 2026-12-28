@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  BadgeCheck, Bookmark, Camera, Film, Heart, Home, MessageCircle, Network, Play, Plus, PlusSquare,
+  BadgeCheck, Bookmark, Camera, Film, Heart, Home, Link2, MessageCircle, Network, Play, Plus, PlusSquare,
   Search, Send, ShieldBan, ShieldCheck, UserRound,
 } from 'lucide-react';
 import {
@@ -22,6 +22,7 @@ import {
   type CyrusCommentEntry, type CyrusSocial, type CyrusViewPost, type NetRef, type PlaybackActions,
 } from './CyrusPlayback';
 import { InstagramDirectSheet } from './InstagramDirectSheet';
+import { InstagramBridgeSheet } from './InstagramBridgeSheet';
 import '../cyrus.css';
 import { useBackLayer } from '../core/backStack';
 
@@ -131,6 +132,7 @@ export function CyrusHome({
   const [viewer, setViewer] = useState<{ list: CyrusViewPost[]; index: number } | null>(null);
   const [commentsFor, setCommentsFor] = useState<CyrusViewPost | null>(null);
   const [dmOpen, setDmOpen] = useState(false);
+  const [igBridgeOpen, setIgBridgeOpen] = useState(false);
   const [sharePost, setSharePost] = useState<CyrusViewPost | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [seenStories, setSeenStories] = useState<Set<string>>(loadSeenStories);
@@ -298,12 +300,19 @@ export function CyrusHome({
   };
 
   useEffect(() => {
-    if (!target) { opened.current = undefined; setMissing(false); return; }
+    if (!target) {
+      opened.current = undefined;
+      setMissing((prev) => (prev ? false : prev));
+      return;
+    }
     if (opened.current === target) return;
     const post = posts.find((p) => p.id === target);
-    if (!post) { setMissing(true); return; }
+    if (!post) {
+      setMissing((prev) => (prev ? prev : true));
+      return;
+    }
     opened.current = target;
-    setMissing(false);
+    setMissing((prev) => (prev ? false : prev));
     openViewer([post], 0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [posts, target]);
@@ -586,6 +595,10 @@ export function CyrusHome({
             </button>
           </nav>
 
+          <button type="button" className="ig-rail-status" onClick={() => setIgBridgeOpen(true)}>
+            <Link2 size={17} />
+            <span>پل اینستاگرام</span>
+          </button>
           <button type="button" className={`ig-rail-status ${relayLive ? 'is-live' : ''}`} onClick={onMesh}>
             <Network size={17} />
             <span>{connected ? `${toFaDigits(connected)} همتا محلی` : relayLive ? 'رلهٔ زنده' : 'اتصال محلی'}</span>
@@ -599,6 +612,9 @@ export function CyrusHome({
             <span>ایران‌ستاگرام</span>
           </button>
           <div className="ig-mobile-top-actions">
+            <button type="button" className="ig-icon-btn" aria-label="پل واقعی اینستاگرام" title="پل واقعی اینستاگرام" onClick={() => setIgBridgeOpen(true)}>
+              <Link2 size={21} />
+            </button>
             <button type="button" className="ig-icon-btn" aria-label="ایجاد ریلز یا استوری" onClick={() => setCreateMenu((v) => !v)}>
               <PlusSquare size={23} />
             </button>
@@ -1083,6 +1099,14 @@ export function CyrusHome({
           onSendDirectToChat={handleSendDirect}
           onOpenMessenger={onOpenMessenger}
           onExternalShare={(p) => { void externalShare(p); }}
+          notify={notify}
+        />
+      )}
+
+      {/* Real Official Meta Instagram Graph API Bridge Sheet */}
+      {igBridgeOpen && (
+        <InstagramBridgeSheet
+          onClose={() => setIgBridgeOpen(false)}
           notify={notify}
         />
       )}

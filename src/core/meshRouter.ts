@@ -678,3 +678,36 @@ export function verifyDeliveryReceipt(
   return { ok: true };
 }
 
+// ---------------------------------------------------------------------------
+// Constant-Bucket Wire Padding (Metadata Privacy)
+// Hides exact plaintext message length inside uniform power-of-two/fixed buckets.
+// Format: [4B big-endian plaintextLen][plaintext bytes][random filler bytes]
+// ---------------------------------------------------------------------------
+export const MESH_PADDING_BUCKETS = [256, 512, 1024, 2048, 4096] as const;
+
+export function padMeshPayload(payload: Uint8Array, minBucket = 256): Uint8Array {
+  const needed = 4 + payload.length;
+  let targetSize = MESH_PADDING_BUCKETS.find((b) => b >= Math.max(minBucket, needed));
+  if (!targetSize) {
+    // Round up to next 1024-byte boundary for larger payloads
+    targetSize = Math.ceil(needed / 1024) * 1024;
+  }
+  const out = new Uint8Array(targetSize);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, payload.length, false);
+  out.set(payload, 4);
+  if (needed < targetSize) {
+    out.set(randomBytes(targetSize - needed), needed);
+  }
+  return out;
+}
+
+export function unpadMeshPayload(padded: Uint8Array): Uint8Array | null {
+  if (padded.length < 4) return null;
+  const view = new DataView(padded.buffer, padded.byteOffset, padded.byteLength);
+  const len = view.getUint32(0, false);
+  if (4 + len > padded.length) return null;
+  return padded.slice(4, 4 + len);
+}
+
+

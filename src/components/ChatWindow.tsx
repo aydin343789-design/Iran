@@ -16,6 +16,7 @@ import {
   Image as ImageIcon,
   Info,
   Lock,
+  LogOut,
   Mic,
   MoreVertical,
   Paperclip,
@@ -33,6 +34,7 @@ import {
   X,
 } from 'lucide-react';
 import { computeDataUrlHash, computeSafetyEmojis } from '../core/crypto';
+import { PROTECTED_CHAT_IDS } from '../core/seed';
 import { useBackLayer } from '../core/backStack';
 import { startDownload } from '../core/downloads';
 import { LIKE } from '../core/reactions';
@@ -92,6 +94,7 @@ interface ChatWindowProps {
   onToggleMute: (chatId: string) => void;
   onTogglePin: (chatId: string) => void;
   onClearHistory: (chatId: string) => void;
+  onDeleteChat?: (chatId: string) => void;
   onRotateGroupKey?: (chatId: string) => void;
   onPreviewImage: (media: MediaAttachment, caption: string) => void;
   onJoinInvite: (payload: string) => void;
@@ -178,6 +181,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   onToggleMute,
   onTogglePin,
   onClearHistory,
+  onDeleteChat,
   onRotateGroupKey: _onRotateGroupKey,
   onPreviewImage,
   onJoinInvite,
@@ -783,6 +787,28 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   <Trash2 size={16} />
                   پاکسازی تاریخچه محلی
                 </button>
+                {onDeleteChat && !PROTECTED_CHAT_IDS.includes(chat.id) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMoreMenu(false);
+                      onDeleteChat(chat.id);
+                    }}
+                    className="w-full px-3.5 py-2.5 flex items-center gap-2.5 text-sm font-semibold hover:bg-[var(--tg-bg-hover)] cursor-pointer"
+                    style={{ color: 'var(--tg-danger)' }}
+                  >
+                    {chat.kind === 'channel' || chat.kind === 'group' ? (
+                      chat.isOwner ? <Trash2 size={16} /> : <LogOut size={16} />
+                    ) : (
+                      <Trash2 size={16} />
+                    )}
+                    {chat.kind === 'channel'
+                      ? (chat.isOwner ? 'حذف کانال' : 'خارج شدن از کانال')
+                      : chat.kind === 'group'
+                        ? (chat.isOwner ? 'حذف گروه' : 'خارج شدن از گروه')
+                        : 'حذف چت'}
+                  </button>
+                )}
               </div>
             )}
           </div>

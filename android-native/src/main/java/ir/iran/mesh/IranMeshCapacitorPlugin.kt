@@ -160,4 +160,96 @@ class IranMeshCapacitorPlugin : Plugin() {
         MeshNativePlugin.stopMeshService(context)
         call.resolve(JSObject().put("running", false))
     }
+
+    @PluginMethod
+    fun sendBleEncrypted(call: PluginCall) {
+        val address = call.getString("address") ?: "*"
+        val msgId = call.getInt("msgId") ?: (System.currentTimeMillis() and 0x7fffffff).toInt()
+        val dataB64 = call.getString("dataB64")
+            ?: return call.reject("dataB64 is required")
+        val resumeFromSeq = call.getInt("resumeFromSeq") ?: 0
+        val (sentLive, queued) = MeshNativePlugin.sendBleEncrypted(context, address, msgId, dataB64, resumeFromSeq)
+        call.resolve(JSObject().put("ok", sentLive || queued).put("sentLive", sentLive).put("queued", queued))
+    }
+
+    @PluginMethod
+    fun sendWifiDirectFile(call: PluginCall) {
+        val targetIp = call.getString("targetIp") ?: ""
+        val transferId = call.getString("transferId") ?: "wfd-${System.currentTimeMillis()}"
+        val dataB64 = call.getString("dataB64")
+            ?: return call.reject("dataB64 is required")
+        val resumeOffset = call.getLong("resumeOffset") ?: 0L
+        MeshNativePlugin.sendWifiDirectFile(context, targetIp, transferId, dataB64, resumeOffset) { ok, queued ->
+            call.resolve(JSObject().put("ok", ok || queued).put("sentLive", ok).put("queued", queued))
+        }
+    }
+
+    @PluginMethod
+    fun requestBatteryExemption(call: PluginCall) {
+        val ignoring = MeshNativePlugin.requestBatteryExemption(context, activity)
+        call.resolve(JSObject().put("ignoring", ignoring))
+    }
+
+    @PluginMethod
+    fun moveToBackground(call: PluginCall) {
+        MeshNativePlugin.moveToBackground(activity)
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun request(call: PluginCall) {
+        val url = call.getString("url") ?: return call.reject("url is required")
+        val method = call.getString("method") ?: "GET"
+        val headers = call.getObject("headers")
+        val body = call.getString("body")
+        val timeoutMs = call.getInt("timeoutMs") ?: 15000
+        val responseType = call.getString("responseType") ?: "text"
+        Thread {
+            runCatching {
+                MeshNativePlugin.httpRequest(url, method, headers, body, timeoutMs, responseType)
+            }.onSuccess { result ->
+                call.resolve(JSObject.fromJSONObject(result))
+            }.onFailure { err ->
+                call.reject(err.message ?: "request_failed")
+            }
+        }.start()
+    }
+
+    @PluginMethod
+    fun saveFile(call: PluginCall) {
+        val fileName = call.getString("fileName") ?: "iran-file"
+        val mimeType = call.getString("mimeType") ?: "application/octet-stream"
+        val base64 = call.getString("base64") ?: return call.reject("base64 is required")
+        val openAfter = call.getBoolean("open") ?: false
+        runCatching {
+            MeshNativePlugin.saveFile(context, fileName, mimeType, base64, openAfter)
+        }.onSuccess { (path, uri, mime) ->
+            call.resolve(JSObject().put("path", path).put("uri", uri).put("mimeType", mime))
+        }.onFailure { err ->
+            call.reject(err.message ?: "save_failed")
+        }
+    }
+
+    @PluginMethod
+    fun downloadFile(call: PluginCall) {
+        val id = call.getString("id") ?: "dl-${System.currentTimeMillis()}"
+        val requests = call.getArray("requests") ?: return call.reject("requests is required")
+        val fileName = call.getString("fileName") ?: "iran-download"
+        val mimeType = call.getString("mimeType")
+        MeshNativePlugin.downloadFile(context, id, requests, fileName, mimeType) { saved, err ->
+            if (saved != null) {
+                call.resolve(JSObject().put("path", saved.first).put("uri", saved.second).put("mimeType", saved.third))
+            } else {
+                call.reject(err ?: "download_failed")
+            }
+        }
+    }
+
+    @PluginMethod
+    fun openFile(call: PluginCall) {
+        val uri = call.getString("uri") ?: return call.reject("uri is required")
+        val mimeType = call.getString("mimeType")
+        MeshNativePlugin.openFile(context, uri, mimeType)
+        call.resolve()
+    }
 }

@@ -19,6 +19,17 @@ import {
   PersistentRelayDb,
   type PersistedRelayBundle,
 } from './src/server/relayDb.ts';
+import {
+  extractBearerToken,
+  fetchAllowedInstagramMedia,
+  fetchInstagramConversations,
+  fetchInstagramMediaFeed,
+  fetchInstagramProfile,
+  fetchInstagramRssFeed,
+  fetchInstagramStories,
+  isAllowedInstagramMediaUrl,
+  sendInstagramDirectMessage,
+} from './src/server/instagramBridge.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -785,6 +796,97 @@ async function startServer() {
     } catch {
       res.status(502).json({ ok: false, error: 'upstream_failed' });
     }
+  });
+
+  // -------------------------------------------------------------------------
+  // Real Official Meta Instagram Graph API Bridge (stateless, zero token storage)
+  // -------------------------------------------------------------------------
+  const MAX_IG_MEDIA_BYTES = 25 * 1024 * 1024;
+
+  app.get('/api/v1/instagram/profile', async (req, res) => {
+    const token = extractBearerToken(req.headers.authorization);
+    if (!token) return res.status(401).json({ ok: false, error: 'missing_token', message: 'توکن معتبر Instagram Graph API ارسال نشده است.' });
+    const result = await fetchInstagramProfile(token);
+    if (!result.ok) return res.status(result.status).json(result);
+    res.json({ ok: true, profile: result.data });
+  });
+
+  app.get('/api/v1/instagram/media-feed', async (req, res) => {
+    const token = extractBearerToken(req.headers.authorization);
+    if (!token) return res.status(401).json({ ok: false, error: 'missing_token', message: 'توکن معتبر ارسال نشده است.' });
+    const limit = Number(req.query.limit || 20);
+    const result = await fetchInstagramMediaFeed(token, Number.isFinite(limit) ? limit : 20);
+    if (!result.ok) return res.status(result.status).json(result);
+    res.json({ ok: true, items: Array.isArray(result.data.data) ? result.data.data : [] });
+  });
+
+  app.get('/api/v1/instagram/stories', async (req, res) => {
+    const token = extractBearerToken(req.headers.authorization);
+    if (!token) return res.status(401).json({ ok: false, error: 'missing_token', message: 'توکن معتبر ارسال نشده است.' });
+    const userId = String(req.query.userId || '');
+    const result = await fetchInstagramStories(token, userId);
+    if (!result.ok) return res.status(result.status).json(result);
+    res.json({ ok: true, items: Array.isArray(result.data.data) ? result.data.data : [] });
+  });
+
+  app.get('/api/v1/instagram/conversations', async (req, res) => {
+    const token = extractBearerToken(req.headers.authorization);
+    if (!token) return res.status(401).json({ ok: false, error: 'missing_token', message: 'توکن معتبر ارسال نشده است.' });
+    const result = await fetchInstagramConversations(token, 15);
+    if (!result.ok) return res.status(result.status).json(result);
+    res.json({ ok: true, conversations: Array.isArray(result.data.data) ? result.data.data : [] });
+  });
+
+  app.post('/api/v1/instagram/messages/send', async (req, res) => {
+    const token = extractBearerToken(req.headers.authorization);
+    if (!token) return res.status(401).json({ ok: false, error: 'missing_token', message: 'توکن معتبر ارسال نشده است.' });
+    const body = req.body as { recipientId?: string; text?: string } | null;
+    const result = await sendInstagramDirectMessage(token, String(body?.recipientId || ''), String(body?.text || ''));
+    if (!result.ok) return res.status(result.status).json(result);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/v1/instagram/media', async (req, res) => {
+    const target = String(req.query.url || '');
+    if (!isAllowedInstagramMediaUrl(target)) {
+      return res.status(403).json({ ok: false, error: 'media_origin_not_allowed' });
+    }
+    try {
+      const upstream = await fetchAllowedInstagramMedia(
+        target,
+        req.headers.range ? String(req.headers.range) : undefined
+      );
+      if (!upstream || (!upstream.ok && upstream.status !== 206)) {
+        return res.status(upstream?.status || 502).end();
+      }
+      const declaredLen = Number(upstream.headers.get('content-length') || 0);
+      if (declaredLen > MAX_IG_MEDIA_BYTES) {
+        return res.status(413).json({ ok: false, error: 'media_too_large' });
+      }
+      for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag']) {
+        const val = upstream.headers.get(h);
+        if (val) res.setHeader(h, val);
+      }
+      res.setHeader('Cache-Control', 'private, max-age=600');
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      if (buf.length > MAX_IG_MEDIA_BYTES) {
+        return res.status(413).end();
+      }
+      res.status(upstream.status).send(buf);
+    } catch {
+      res.status(502).end();
+    }
+  });
+
+  app.get('/api/v1/instagram/rss-feed', async (req, res) => {
+    const url = String(req.query.url || '').trim();
+    if (!url || url.length > 1024) {
+      return res.status(400).json({ ok: false, error: 'missing_url', message: 'آدرس فید RSS یا JSON وارد نشده است.' });
+    }
+    const result = await fetchInstagramRssFeed(url);
+    if (!result.ok) return res.status(result.status).json(result);
+    res.setHeader('Cache-Control', 'private, max-age=120');
+    res.json({ ok: true, feedTitle: result.feedTitle, items: result.items });
   });
 
   // Shared server-side Gemini clients (never exposed to the browser)
