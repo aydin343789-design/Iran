@@ -249,13 +249,13 @@ class MeshForegroundService : Service() {
             when (chosen) {
                 IranMeshRouter.ChosenMedium.WIFI_DIRECT -> {
                     wifiDirectEngine?.sendEncryptedMessageByToken(groupOwnerToken, raw) { ok ->
-                        if (ok) db.markOutboxDelivered(row.id)
+                        if (ok) db.markOutboxSentAwaitingAck(row.id, "wifi-direct")
                         else db.markOutboxRetry(row.id, "wfd_send_failed")
                     }
                 }
                 IranMeshRouter.ChosenMedium.BLE_GATT -> {
                     val sent = bleEngine?.broadcastEncrypted(raw, row.id.hashCode()) ?: false
-                    if (sent) db.markOutboxDelivered(row.id)
+                    if (sent) db.markOutboxSentAwaitingAck(row.id, "ble-gatt")
                     else db.markOutboxRetry(row.id, "ble_send_failed")
                 }
                 IranMeshRouter.ChosenMedium.DTN_OUTBOX -> { /* keep queued until link returns */ }

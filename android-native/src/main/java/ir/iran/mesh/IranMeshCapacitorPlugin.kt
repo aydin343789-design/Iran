@@ -31,6 +31,10 @@ import org.json.JSONObject
         Permission(
             alias = "wifiDirect",
             strings = [Manifest.permission.NEARBY_WIFI_DEVICES, Manifest.permission.ACCESS_FINE_LOCATION]
+        ),
+        Permission(
+            alias = "location",
+            strings = [Manifest.permission.ACCESS_FINE_LOCATION]
         )
     ]
 )
@@ -115,6 +119,79 @@ class IranMeshCapacitorPlugin : Plugin() {
     private fun notificationsCallback(call: PluginCall) {
         val granted = getPermissionState("notifications") == PermissionState.GRANTED
         call.resolve(JSObject().put("granted", granted))
+    }
+
+    @PluginMethod
+    fun checkRadioPermissions(call: PluginCall) {
+        val btGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            getPermissionState("bluetooth") == PermissionState.GRANTED
+        } else {
+            getPermissionState("location") == PermissionState.GRANTED
+        }
+        val wifiGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            getPermissionState("wifiDirect") == PermissionState.GRANTED
+        } else {
+            getPermissionState("location") == PermissionState.GRANTED
+        }
+        val notifGranted = MeshNativePlugin.checkNotificationPermission(context)
+        val fgGranted = true
+        call.resolve(
+            JSObject()
+                .put("bluetooth", btGranted)
+                .put("wifiDirect", wifiGranted)
+                .put("notifications", notifGranted)
+                .put("foregroundService", fgGranted)
+                .put("sdk", Build.VERSION.SDK_INT)
+        )
+    }
+
+    @PluginMethod
+    fun requestBluetoothPermissions(call: PluginCall) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            requestPermissionForAlias("bluetooth", call, "bluetoothCallback")
+        } else {
+            requestPermissionForAlias("location", call, "bluetoothCallback")
+        }
+    }
+
+    @PermissionCallback
+    private fun bluetoothCallback(call: PluginCall) {
+        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            getPermissionState("bluetooth") == PermissionState.GRANTED
+        } else {
+            getPermissionState("location") == PermissionState.GRANTED
+        }
+        call.resolve(JSObject().put("granted", granted))
+    }
+
+    @PluginMethod
+    fun requestWifiDirectPermissions(call: PluginCall) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            requestPermissionForAlias("wifiDirect", call, "wifiDirectCallback")
+        } else {
+            requestPermissionForAlias("location", call, "wifiDirectCallback")
+        }
+    }
+
+    @PermissionCallback
+    private fun wifiDirectCallback(call: PluginCall) {
+        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            getPermissionState("wifiDirect") == PermissionState.GRANTED
+        } else {
+            getPermissionState("location") == PermissionState.GRANTED
+        }
+        call.resolve(JSObject().put("granted", granted))
+    }
+
+    @PluginMethod
+    fun getPendingOutboxCount(call: PluginCall) {
+        val db = MeshDatabase(context)
+        val count = try {
+            db.getPendingOutboxCount()
+        } finally {
+            db.close()
+        }
+        call.resolve(JSObject().put("count", count))
     }
 
     @PluginMethod

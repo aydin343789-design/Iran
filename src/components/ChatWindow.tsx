@@ -12,6 +12,7 @@ import {
   ExternalLink,
   Eye,
   FileText,
+  Film,
   Forward,
   Image as ImageIcon,
   Info,
@@ -21,6 +22,7 @@ import {
   MoreVertical,
   Paperclip,
   Pin,
+  Play,
   RefreshCw,
   Reply,
   Search,
@@ -101,14 +103,70 @@ interface ChatWindowProps {
   onNotify: (msg: string) => void;
   onRefreshChannel?: (connectChannelId: string) => Promise<number>;
   onSubscribeChannel?: (chatId: string) => void;
+  onOpenCyrus?: (postId: string) => void;
 }
 
-const QUICK_REACTIONS = ['👍', '❤️', '🔥', '😂', '👏', '🔐'];
-const EMOJI_GRID = [
-  '😊', '😂', '❤️', '🙏', '👍', '👏', '🔥', '✨',
-  '😍', '🤝', '🎉', '💯', '🤔', '😎', '🥳', '😌',
-  '🔐', '🛡️', '🔑', '📡', '📶', '🚀', '🌿', '☕',
-  '📌', '📎', '🎙️', '📷', '✅', '⚡', '🌙', '🕊️',
+const QUICK_REACTIONS = ['👍', '❤️', '🔥', '😂', '😮', '😢', '👏', '🎉'];
+const EMOJI_CATEGORIES: ReadonlyArray<{ id: string; icon: string; label: string; emojis: readonly string[] }> = [
+  {
+    id: 'faces',
+    icon: '😊',
+    label: 'چهره‌ها',
+    emojis: [
+      '😀', '😃', '😄', '😁', '😆', '😅', '🤣', '😂',
+      '🙂', '🙃', '😉', '😊', '😇', '🥰', '😍', '🤩',
+      '😘', '😗', '😚', '😋', '😛', '😜', '🤪', '😝',
+      '🤗', '🤭', '🤫', '🤔', '🫡', '🤐', '🤨', '😐',
+      '😑', '😶', '😏', '😒', '🙄', '😬', '😌', '😔',
+      '😪', '😴', '🥳', '😎', '🤓', '🧐', '😕', '😟',
+      '😮', '😲', '😳', '🥺', '😢', '😭', '😤', '😠',
+    ],
+  },
+  {
+    id: 'hearts',
+    icon: '❤️',
+    label: 'قلب و احساس',
+    emojis: [
+      '❤️', '🧡', '💛', '💚', '💙', '💜', '🖤', '🤍',
+      '🤎', '💔', '❤️‍🔥', '❤️‍🩹', '❣️', '💕', '💞', '💓',
+      '💗', '💖', '💘', '💝', '✨', '⭐', '🌟', '💫',
+      '🔥', '💯', '🎉', '🎊', '🎈', '🎁', '🏆', '🥇',
+      '🌹', '🌸', '🌺', '🌻', '🌷', '💐', '🕊️', '🦋',
+    ],
+  },
+  {
+    id: 'hands',
+    icon: '👍',
+    label: 'دست‌ها',
+    emojis: [
+      '👍', '👎', '👏', '🙌', '🫶', '🤝', '🙏', '✌️',
+      '🤞', '🤟', '🤘', '🤙', '👌', '🤌', '👋', '🤚',
+      '✋', '🖐️', '☝️', '👆', '👇', '👈', '👉', '💪',
+      '🫡', '✍️', '🤳', '🫂', '👑', '💎', '🧿', '☀️',
+    ],
+  },
+  {
+    id: 'life',
+    icon: '☕',
+    label: 'زندگی و غذا',
+    emojis: [
+      '☕', '🍵', '🥤', '🧃', '🍰', '🎂', '🍪', '🍫',
+      '🍕', '🍔', '🍟', '🌯', '🥗', '🍎', '🍉', '🍓',
+      '🍇', '🍒', '🍋', '🌿', '🍀', '🌲', '🌊', '🌙',
+      '⛅', '🌈', '❄️', '⚡', '🚗', '✈️', '🏠', '🌍',
+    ],
+  },
+  {
+    id: 'tools',
+    icon: '🔐',
+    label: 'ابزار و نماد',
+    emojis: [
+      '🔐', '🔒', '🔓', '🛡️', '🔑', '📡', '📶', '🚀',
+      '💡', '📌', '📎', '📝', '📚', '📅', '⏰', '🔔',
+      '🎙️', '🎧', '🎵', '🎶', '🎬', '📷', '📹', '💻',
+      '📱', '✅', '❌', '⚠️', 'ℹ️', '❓', '❗', '💬',
+    ],
+  },
 ];
 
 async function compressImageFile(file: File): Promise<{
@@ -140,15 +198,22 @@ async function compressImageFile(file: File): Promise<{
       canvas.height = height;
       const ctx = canvas.getContext('2d');
       if (!ctx) {
+        canvas.width = 0;
+        canvas.height = 0;
+        img.src = '';
         resolve({ dataUrl: rawUrl, sizeBytes: file.size, width, height, mimeType: file.type });
         return;
       }
       ctx.drawImage(img, 0, 0, width, height);
       const outUrl = canvas.toDataURL('image/jpeg', 0.78);
+      canvas.width = 0;
+      canvas.height = 0;
+      img.src = '';
       const approxBytes = Math.round((outUrl.length * 3) / 4);
       resolve({ dataUrl: outUrl, sizeBytes: approxBytes, width, height, mimeType: 'image/jpeg' });
     };
     img.onerror = () => {
+      img.src = '';
       resolve({ dataUrl: rawUrl, sizeBytes: file.size, width: 0, height: 0, mimeType: file.type });
     };
     img.src = rawUrl;
@@ -188,6 +253,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   onNotify,
   onRefreshChannel,
   onSubscribeChannel,
+  onOpenCyrus,
 }) => {
   const [text, setText] = useState('');
   const [replyTo, setReplyTo] = useState<MessageReplyRef | null>(null);
@@ -198,16 +264,18 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   const fileSelection = useRef(0);
   const [showAttachMenu, setShowAttachMenu] = useState(false);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+  const [emojiCat, setEmojiCat] = useState('faces');
   const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [activeActionMsgId, setActiveActionMsgId] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ msgId: string; x: number; y: number } | null>(null);
+  const [renderLimit, setRenderLimit] = useState(60);
   // Android back closes these one at a time before leaving the chat.
   useBackLayer(showAttachMenu, () => setShowAttachMenu(false));
   useBackLayer(showEmojiPicker, () => setShowEmojiPicker(false));
   useBackLayer(showMoreMenu, () => setShowMoreMenu(false));
   useBackLayer(searchOpen, () => { setSearchOpen(false); setSearchQuery(''); });
-  useBackLayer(Boolean(activeActionMsgId), () => setActiveActionMsgId(null));
+  useBackLayer(Boolean(contextMenu), () => setContextMenu(null));
   useBackLayer(Boolean(pendingMedia), () => { setPendingMedia(null); setPendingAsset(undefined); });
   const [refreshing, setRefreshing] = useState(false);
 
@@ -228,7 +296,22 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   const listEndRef = useRef<HTMLDivElement | null>(null);
   const msgNodesRef = useRef<Record<string, HTMLDivElement | null>>({});
   const moreRef = useRef<HTMLDivElement | null>(null);
+  const longPressRef = useRef<{ timer: number | null; x: number; y: number }>({ timer: null, x: 0, y: 0 });
   const lastChatRef = useRef<string | undefined>(undefined);
+
+  const openContextMenuAt = (msgId: string, clientX: number, clientY: number) => {
+    setShowAttachMenu(false);
+    setShowEmojiPicker(false);
+    setShowMoreMenu(false);
+    setContextMenu({ msgId, x: clientX, y: clientY });
+  };
+
+  const clearLongPress = () => {
+    if (longPressRef.current.timer !== null) {
+      window.clearTimeout(longPressRef.current.timer);
+      longPressRef.current.timer = null;
+    }
+  };
 
   // Reset transient UI when switching chats
   useEffect(() => {
@@ -242,7 +325,9 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     setShowMoreMenu(false);
     setSearchOpen(false);
     setSearchQuery('');
-    setActiveActionMsgId(null);
+    setContextMenu(null);
+    setRenderLimit(60);
+    clearLongPress();
   }, [chat?.id]);
 
   // Scroll smoothly to latest message
@@ -253,20 +338,36 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     listEndRef.current?.scrollIntoView({ behavior: switched ? 'auto' : 'smooth', block: 'end' });
   }, [chat?.id, messages.length, isPeerTyping]);
 
-  // Close menus on outside click
+  // Close menus on outside click / Escape
   useEffect(() => {
     const handler = (e: MouseEvent) => {
       if (moreRef.current && !moreRef.current.contains(e.target as Node)) {
         setShowMoreMenu(false);
       }
+      if (!(e.target as Element)?.closest?.('[data-ctx-menu]')) {
+        setContextMenu(null);
+      }
+    };
+    const keyHandler = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setContextMenu(null);
+        setShowMoreMenu(false);
+        setShowEmojiPicker(false);
+        setShowAttachMenu(false);
+      }
     };
     document.addEventListener('mousedown', handler);
-    return () => document.removeEventListener('mousedown', handler);
+    document.addEventListener('keydown', keyHandler);
+    return () => {
+      document.removeEventListener('mousedown', handler);
+      document.removeEventListener('keydown', keyHandler);
+    };
   }, []);
 
-  // Cleanup recorder on unmount
+  // Cleanup recorder & timers on unmount
   useEffect(() => {
     return () => {
+      clearLongPress();
       if (recordTimerRef.current) window.clearInterval(recordTimerRef.current);
       streamRef.current?.getTracks().forEach((t) => t.stop());
     };
@@ -279,14 +380,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
   const displayedMessages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return messages.slice(-200);
+    if (!q) return messages.slice(-renderLimit);
     return messages.filter(
       (m) =>
         m.text.toLowerCase().includes(q) ||
         m.media?.name.toLowerCase().includes(q) ||
         m.senderName.toLowerCase().includes(q)
     );
-  }, [messages, searchQuery]);
+  }, [messages, searchQuery, renderLimit]);
 
   if (!chat) {
     return (
@@ -865,9 +966,23 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       {/* Message Stream */}
       <div
         className="relative z-10 flex-1 overflow-y-auto tg-scroll px-3 sm:px-6 md:px-10 py-4"
-        onClick={() => setActiveActionMsgId(null)}
+        onClick={() => setContextMenu(null)}
+        onScroll={() => { if (contextMenu) setContextMenu(null); }}
       >
         <div className="max-w-3xl mx-auto space-y-2">
+          {!searchQuery && messages.length > renderLimit && (
+            <div className="flex justify-center my-2">
+              <button
+                type="button"
+                onClick={() => setRenderLimit((n) => n + 40)}
+                className="px-4 py-1.5 rounded-full text-xs font-semibold cursor-pointer backdrop-blur-xs hover:opacity-90"
+                style={{ backgroundColor: 'var(--tg-system-bg)', color: 'var(--tg-system-text)' }}
+              >
+                نمایش پیام‌های قدیمی‌تر ({toFaDigits(messages.length - renderLimit)})
+              </button>
+            </div>
+          )}
+
           {/* End-to-end encryption notice pill */}
           {!searchQuery && chat.kind === 'direct' && (
             <div className="flex justify-center my-2">
@@ -925,7 +1040,6 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             }
 
             const isOut = msg.outgoing && (chat.kind !== 'channel' || isOpenPublicChannel);
-            const actionsVisible = activeActionMsgId === msg.id;
             const liked = Boolean(msg.reactions?.[LIKE]?.includes(identity.id));
             // A bot file that is not on the device yet: show a download card only.
             const remoteFile = !isAlbum(msg) && msg.media?.botRef && !msg.media.dataUrl ? msg.media : null;
@@ -960,8 +1074,33 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   onContextMenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
-                    setActiveActionMsgId(actionsVisible ? null : msg.id);
+                    openContextMenuAt(msg.id, e.clientX, e.clientY);
                   }}
+                  onTouchStart={(e) => {
+                    if ((e.target as Element).closest('button, a, input, textarea, video, audio')) return;
+                    const touch = e.touches[0];
+                    if (!touch) return;
+                    clearLongPress();
+                    longPressRef.current.x = touch.clientX;
+                    longPressRef.current.y = touch.clientY;
+                    longPressRef.current.timer = window.setTimeout(() => {
+                      longPressRef.current.timer = null;
+                      openContextMenuAt(msg.id, touch.clientX, touch.clientY);
+                    }, 480);
+                  }}
+                  onTouchMove={(e) => {
+                    if (longPressRef.current.timer === null) return;
+                    const touch = e.touches[0];
+                    if (!touch) return;
+                    if (
+                      Math.abs(touch.clientX - longPressRef.current.x) > 10 ||
+                      Math.abs(touch.clientY - longPressRef.current.y) > 10
+                    ) {
+                      clearLongPress();
+                    }
+                  }}
+                  onTouchEnd={clearLongPress}
+                  onTouchCancel={clearLongPress}
                   onDoubleClick={(e) => {
                     if (msg.isSystem || (e.target as Element).closest('button, a, img, video, audio, input, textarea')) return;
                     window.getSelection()?.removeAllRanges();
@@ -1149,7 +1288,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                       >
                         {chat.connectChannelId
                           ? renderTelegramFormattedText(msg.text, onJoinInvite)
-                          : renderTextWithLinks(msg.text, onJoinInvite)}
+                          : renderTextWithLinks(msg.text, onJoinInvite, onOpenCyrus)}
                       </div>
                     )}
 
@@ -1238,88 +1377,6 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                         </span>
                       )}
                     </div>
-
-                    {/* Floating action bar on right-click or hover */}
-                    {actionsVisible && (
-                      <div
-                        onClick={(e) => e.stopPropagation()}
-                        className={`absolute bottom-full mb-1.5 z-30 rounded-2xl shadow-xl border p-1.5 anim-modal ${
-                          isOut ? 'right-0' : 'left-0'
-                        }`}
-                        style={{
-                          backgroundColor: 'var(--tg-modal-bg)',
-                          borderColor: 'var(--tg-border)',
-                        }}
-                      >
-                        <div className="flex items-center gap-0.5 px-1 pb-1.5 mb-1 border-b" style={{ borderColor: 'var(--tg-border)' }}>
-                          {QUICK_REACTIONS.map((em) => (
-                            <button
-                              key={em}
-                              type="button"
-                              onClick={() => {
-                                onToggleReaction(chat.id, msg.id, em);
-                                setActiveActionMsgId(null);
-                              }}
-                              className="w-7 h-7 rounded-full hover:bg-[var(--tg-bg-hover)] flex items-center justify-center text-sm cursor-pointer transition-transform hover:scale-125"
-                            >
-                              {em}
-                            </button>
-                          ))}
-                        </div>
-                        <div className="flex flex-col min-w-[168px]">
-                          {canWrite && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setReplyTo({
-                                  id: msg.id,
-                                  senderName: msg.outgoing ? 'شما' : msg.senderName,
-                                  preview:
-                                    msg.text ||
-                                    (msg.media?.kind === 'image'
-                                      ? 'عکس'
-                                      : msg.media?.kind === 'voice'
-                                        ? 'پیام صوتی'
-                                        : msg.media?.name || ''),
-                                });
-                                setActiveActionMsgId(null);
-                                textareaRef.current?.focus();
-                              }}
-                              className="px-2.5 py-1.5 rounded-xl text-xs font-medium flex items-center gap-2 hover:bg-[var(--tg-bg-hover)] cursor-pointer"
-                              style={{ color: 'var(--tg-text)' }}
-                            >
-                              <Reply size={14} /> پاسخ
-                            </button>
-                          )}
-
-                          {msg.text && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                navigator.clipboard?.writeText(msg.text);
-                                onNotify('متن پیام کپی شد.');
-                                setActiveActionMsgId(null);
-                              }}
-                              className="px-2.5 py-1.5 rounded-xl text-xs font-medium flex items-center gap-2 hover:bg-[var(--tg-bg-hover)] cursor-pointer"
-                              style={{ color: 'var(--tg-text)' }}
-                            >
-                              <Copy size={14} /> کپی متن
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onDeleteMessage(chat.id, msg.id);
-                              setActiveActionMsgId(null);
-                            }}
-                            className="px-2.5 py-1.5 rounded-xl text-xs font-medium flex items-center gap-2 hover:bg-[var(--tg-bg-hover)] cursor-pointer"
-                            style={{ color: 'var(--tg-danger)' }}
-                          >
-                            <Trash2 size={14} /> حذف از دستگاه
-                          </button>
-                        </div>
-                      </div>
-                    )}
                   </div>
 
                   {/* Subtle hover quick triggers beside bubble */}
@@ -1362,7 +1419,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        setActiveActionMsgId(actionsVisible ? null : msg.id);
+                        openContextMenuAt(msg.id, e.clientX, e.clientY);
                       }}
                       title="گزینه‌های بیشتر"
                       className="w-7 h-7 rounded-full flex items-center justify-center backdrop-blur-xs cursor-pointer"
@@ -1457,30 +1514,58 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 onChange={(e) => handleFilePick(e, false)}
               />
 
-              {/* Emoji popover */}
-              {showEmojiPicker && (
-                <div
-                  className="absolute bottom-15 right-0 w-72 p-3 rounded-2xl shadow-xl border grid grid-cols-8 gap-1 anim-modal z-30"
-                  style={{
-                    backgroundColor: 'var(--tg-modal-bg)',
-                    borderColor: 'var(--tg-border)',
-                  }}
-                >
-                  {EMOJI_GRID.map((em) => (
-                    <button
-                      key={em}
-                      type="button"
-                      onClick={() => {
-                        setText((prev) => prev + em);
-                        textareaRef.current?.focus();
-                      }}
-                      className="w-8 h-8 rounded-lg hover:bg-[var(--tg-bg-hover)] flex items-center justify-center text-lg cursor-pointer"
+              {/* Categorized Emoji Popover */}
+              {showEmojiPicker && (() => {
+                const activeGroup = EMOJI_CATEGORIES.find((c) => c.id === emojiCat) || EMOJI_CATEGORIES[0];
+                return (
+                  <div
+                    className="absolute bottom-15 right-0 w-[min(19.5rem,calc(100vw-2rem))] rounded-2xl shadow-xl border overflow-hidden anim-modal z-30"
+                    style={{
+                      backgroundColor: 'var(--tg-modal-bg)',
+                      borderColor: 'var(--tg-border)',
+                    }}
+                  >
+                    <div
+                      className="flex items-center justify-between gap-1 px-2 py-1.5 border-b"
+                      style={{ borderColor: 'var(--tg-border)' }}
                     >
-                      {em}
-                    </button>
-                  ))}
-                </div>
-              )}
+                      {EMOJI_CATEGORIES.map((cat) => {
+                        const selected = cat.id === activeGroup.id;
+                        return (
+                          <button
+                            key={cat.id}
+                            type="button"
+                            title={cat.label}
+                            aria-label={cat.label}
+                            onClick={() => setEmojiCat(cat.id)}
+                            className="flex-1 h-8 rounded-lg flex items-center justify-center text-base cursor-pointer transition-colors"
+                            style={{
+                              backgroundColor: selected ? 'var(--tg-accent-soft)' : 'transparent',
+                            }}
+                          >
+                            {cat.icon}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="p-2 grid grid-cols-8 gap-0.5 max-h-52 overflow-y-auto tg-scroll">
+                      {activeGroup.emojis.map((em, idx) => (
+                        <button
+                          key={`${activeGroup.id}-${idx}`}
+                          type="button"
+                          onClick={() => {
+                            setText((prev) => prev + em);
+                            textareaRef.current?.focus();
+                          }}
+                          className="w-8 h-8 rounded-lg hover:bg-[var(--tg-bg-hover)] flex items-center justify-center text-lg cursor-pointer"
+                        >
+                          {em}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Attachment popover */}
               {showAttachMenu && (
@@ -1731,6 +1816,99 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           )}
         </div>
       </div>
+      {/* Pointer-anchored message context menu (rendered outside .anim-msg so fixed coords stay exact) */}
+      {contextMenu && (() => {
+        const targetMsg = messages.find((m) => m.id === contextMenu.msgId);
+        if (!targetMsg) return null;
+        const menuW = 252;
+        const menuH = 186;
+        const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
+        const vh = typeof window !== 'undefined' ? window.innerHeight : 844;
+        const left = Math.max(8, Math.min(vw - menuW - 8, contextMenu.x + menuW > vw - 8 ? contextMenu.x - menuW : contextMenu.x));
+        const top = Math.max(8, Math.min(vh - menuH - 8, contextMenu.y + menuH > vh - 8 ? contextMenu.y - menuH : contextMenu.y));
+        return (
+          <div
+            data-ctx-menu="true"
+            onClick={(e) => e.stopPropagation()}
+            className="fixed z-50 rounded-2xl shadow-2xl border p-1.5 anim-modal"
+            style={{
+              left: `${left}px`,
+              top: `${top}px`,
+              width: `${menuW}px`,
+              backgroundColor: 'var(--tg-modal-bg)',
+              borderColor: 'var(--tg-border)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-0.5 px-1 pb-1.5 mb-1 border-b" style={{ borderColor: 'var(--tg-border)' }}>
+              {QUICK_REACTIONS.map((em) => (
+                <button
+                  key={em}
+                  type="button"
+                  onClick={() => {
+                    onToggleReaction(chat.id, targetMsg.id, em);
+                    setContextMenu(null);
+                  }}
+                  className="w-7 h-7 rounded-full hover:bg-[var(--tg-bg-hover)] flex items-center justify-center text-sm cursor-pointer transition-transform hover:scale-125"
+                >
+                  {em}
+                </button>
+              ))}
+            </div>
+            <div className="flex flex-col">
+              {canWrite && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReplyTo({
+                      id: targetMsg.id,
+                      senderName: targetMsg.outgoing ? 'شما' : targetMsg.senderName,
+                      preview:
+                        targetMsg.text ||
+                        (targetMsg.media?.kind === 'image'
+                          ? 'عکس'
+                          : targetMsg.media?.kind === 'voice'
+                            ? 'پیام صوتی'
+                            : targetMsg.media?.name || ''),
+                    });
+                    setContextMenu(null);
+                    textareaRef.current?.focus();
+                  }}
+                  className="px-2.5 py-2 rounded-xl text-xs font-medium flex items-center gap-2 hover:bg-[var(--tg-bg-hover)] cursor-pointer"
+                  style={{ color: 'var(--tg-text)' }}
+                >
+                  <Reply size={14} /> پاسخ
+                </button>
+              )}
+
+              {targetMsg.text && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(targetMsg.text);
+                    onNotify('متن پیام کپی شد.');
+                    setContextMenu(null);
+                  }}
+                  className="px-2.5 py-2 rounded-xl text-xs font-medium flex items-center gap-2 hover:bg-[var(--tg-bg-hover)] cursor-pointer"
+                  style={{ color: 'var(--tg-text)' }}
+                >
+                  <Copy size={14} /> کپی متن
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  onDeleteMessage(chat.id, targetMsg.id);
+                  setContextMenu(null);
+                }}
+                className="px-2.5 py-2 rounded-xl text-xs font-medium flex items-center gap-2 hover:bg-[var(--tg-bg-hover)] cursor-pointer"
+                style={{ color: 'var(--tg-danger)' }}
+              >
+                <Trash2 size={14} /> حذف از دستگاه
+              </button>
+            </div>
+          </div>
+        );
+      })()}
     </main>
   );
 };
@@ -1738,12 +1916,52 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
 function renderTextWithLinks(
   text: string,
-  onJoinInvite?: (payload: string) => void
+  onJoinInvite?: (payload: string) => void,
+  onOpenCyrus?: (postId: string) => void,
 ): React.ReactNode {
   const parts = text.split(/(https?:\/\/[^\s]+)/g);
   return parts.map((part, index) => {
     if (!/^https?:\/\//.test(part)) {
       return <React.Fragment key={index}>{part}</React.Fragment>;
+    }
+    const cyrusMatch = part.match(/#cyrus\/([a-zA-Z0-9_-]{3,80})(?:[/?#]|$)/);
+    if (cyrusMatch) {
+      const postId = cyrusMatch[1];
+      const isStory = text.includes('استوری از ');
+      return (
+        <button
+          key={index}
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (onOpenCyrus) {
+              onOpenCyrus(postId);
+            } else if (typeof window !== 'undefined') {
+              window.location.hash = `cyrus/${postId}`;
+            }
+          }}
+          className="mt-1.5 w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl border text-right cursor-pointer transition-opacity hover:opacity-90"
+          style={{
+            backgroundColor: 'var(--tg-accent-soft)',
+            borderColor: 'var(--tg-accent)',
+            color: 'var(--tg-text)',
+          }}
+        >
+          <span
+            className="w-9 h-9 rounded-full flex items-center justify-center shrink-0 text-white"
+            style={{ backgroundColor: 'var(--tg-accent)' }}
+          >
+            <Play size={16} fill="currentColor" />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="flex items-center gap-1 text-[12.5px] font-bold">
+              <Film size={13} style={{ color: 'var(--tg-accent)' }} />
+              {isStory ? 'مشاهدهٔ استوری در ایران‌ستاگرام' : 'پخش ریلز در ایران‌ستاگرام'}
+            </span>
+            <span className="block text-[10.5px] opacity-75">باز کردن مستقیم داخل اپلیکیشن</span>
+          </span>
+        </button>
+      );
     }
     const isInternalInvite =
       typeof window !== 'undefined' &&

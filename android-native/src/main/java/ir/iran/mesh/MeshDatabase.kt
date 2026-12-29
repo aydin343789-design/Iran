@@ -231,7 +231,7 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
         val now = System.currentTimeMillis()
         val rows = mutableListOf<OutboxRow>()
         val cursor = readableDatabase.rawQuery(
-            "SELECT id, mailbox_tag, wire_cipher, priority, retry_count FROM outbox_queue WHERE status = 'queued' AND expires_at > ? AND next_retry_at <= ? ORDER BY priority DESC, created_at ASC LIMIT ?",
+            "SELECT id, mailbox_tag, wire_cipher, priority, retry_count FROM outbox_queue WHERE status IN ('queued', 'awaiting_ack') AND expires_at > ? AND next_retry_at <= ? ORDER BY priority DESC, created_at ASC LIMIT ?",
             arrayOf(now.toString(), now.toString(), limit.toString())
         )
         cursor.use {
@@ -252,8 +252,31 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
         return rows
     }
 
+    /**
+     * Marks an outbox row as transmitted over BLE/Wi-Fi Direct while waiting for
+     * a cryptographically verified end-to-end signed ACK receipt.
+     * NEVER deletes the row or marks it delivered on radio send success alone.
+     */
+    fun markOutboxSentAwaitingAck(id: String, medium: String) {
+        val cursor = readableDatabase.rawQuery(
+            "SELECT retry_count FROM outbox_queue WHERE id = ?",
+            arrayOf(id)
+        )
+        val currentRetries = cursor.use { if (it.moveToFirst()) it.getInt(0) else 0 }
+        val nextRetries = currentRetries + 1
+        val delayMs = (15_000L * (1L shl nextRetries.coerceAtMost(7))).coerceAtMost(MAX_RETRY_BACKOFF_MS)
+        val safeMedium = medium.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(24)
+        val cv = ContentValues().apply {
+            put("status", "awaiting_ack")
+            put("retry_count", nextRetries)
+            put("next_retry_at", System.currentTimeMillis() + delayMs)
+            put("last_error_code", "awaiting_ack_$safeMedium")
+        }
+        writableDatabase.update("outbox_queue", cv, "id = ?", arrayOf(id))
+    }
+
     fun markOutboxDelivered(idOrHash: String) {
-        // Remove delivered ciphertext promptly for data minimization
+        // Call ONLY after verifying an end-to-end signed delivery receipt.
         writableDatabase.delete("outbox_queue", "id = ?", arrayOf(idOrHash))
         val hashed = KeystoreCryptoVault.hashOpaqueTag("ob:$idOrHash", 24)
         writableDatabase.delete("outbox_queue", "id = ?", arrayOf(hashed))
@@ -302,8 +325,9 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
         writableDatabase.beginTransaction()
         try {
             writableDatabase.insertWithOnConflict("delivery_receipts", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-            val obHash = KeystoreCryptoVault.hashOpaqueTag("ob:$originTag:$packetId", 24)
-            writableDatabase.delete("outbox_queue", "id = ?", arrayOf(obHash))
+            val obHashScoped = KeystoreCryptoVault.hashOpaqueTag("ob:$originTag:$packetId", 24)
+            val obHashPlain = KeystoreCryptoVault.hashOpaqueTag("ob:$packetId", 24)
+            writableDatabase.delete("outbox_queue", "id = ? OR id = ?", arrayOf(obHashScoped, obHashPlain))
             writableDatabase.setTransactionSuccessful()
         } finally {
             writableDatabase.endTransaction()
@@ -443,7 +467,7 @@ class MeshDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     fun getPendingOutboxCount(): Int {
         val now = System.currentTimeMillis()
         val cursor = readableDatabase.rawQuery(
-            "SELECT COUNT(*) FROM outbox_queue WHERE status = 'queued' AND expires_at > ?",
+            "SELECT COUNT(*) FROM outbox_queue WHERE status IN ('queued', 'awaiting_ack') AND expires_at > ?",
             arrayOf(now.toString())
         )
         return cursor.use { if (it.moveToFirst()) it.getInt(0) else 0 }

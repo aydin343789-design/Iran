@@ -146,13 +146,32 @@ function normalizeExternalUrl(raw: string): string {
     .replace(/^https?:\/\/cdn(\d*)\.telesco\.pe\//i, 'https://cdn$1.telesco.pe/');
 }
 
+export function extractTelegramAvatarFromHtml(html: string): string | undefined {
+  const candidates: Array<string | undefined> = [
+    /tgme_page_photo_image[\s\S]{0,400}?<img[^>]+src=["']([^"']+)["']/i.exec(html)?.[1],
+    /tgme_channel_info_header[\s\S]{0,500}?<img[^>]+src=["']([^"']+)["']/i.exec(html)?.[1],
+    /tgme_channel_info_header[\s\S]{0,500}?background-image:\s*url\(['"]?([^'")]+)['"]?\)/i.exec(html)?.[1],
+    /tgme_widget_message_user_photo[\s\S]{0,250}?<img[^>]+src=["']([^"']+)["']/i.exec(html)?.[1],
+    /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i.exec(html)?.[1],
+    /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i.exec(html)?.[1],
+    /<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i.exec(html)?.[1],
+  ];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const cleaned = normalizeExternalUrl(decodeHtmlEntities(raw).trim());
+    if (!/^https:\/\//i.test(cleaned)) continue;
+    // Skip generic Telegram logo placeholder images
+    if (/telegram\.org\/img\/t_logo/i.test(cleaned)) continue;
+    return cleaned;
+  }
+  return undefined;
+}
+
 export function parseTelegramWidgetHtml(html: string, username: string, routeId: string): PublicMirrorResult {
-  const titleMatch = /<meta\s+property="og:title"\s+content="([^"]*)"/i.exec(html);
+  const titleMatch = /<meta\s+property=["']og:title["']\s+content=["']([^"']*)["']/i.exec(html)
+    || /<meta\s+content=["']([^"']*)["']\s+property=["']og:title["']/i.exec(html);
   const title = titleMatch ? decodeHtmlEntities(stripTelegramHtml(titleMatch[1])) : `@${username}`;
-  const ogImg = /<meta\s+property="og:image"\s+content="([^"]+)"/i.exec(html)?.[1];
-  const pagePhoto = /tgme_page_photo_image[\s\S]{0,260}?<img[^>]+src="([^"]+)"/i.exec(html)?.[1];
-  const rawAvatar = decodeHtmlEntities(pagePhoto || ogImg || '');
-  const avatarUrl = rawAvatar ? normalizeExternalUrl(rawAvatar) : undefined;
+  const avatarUrl = extractTelegramAvatarFromHtml(html);
   const subMatch = /<span class="counter_value">([^<]+)<\/span>\s*<span class="counter_type">subscribers?/i.exec(html);
   const subscribers = subMatch ? parseCount(subMatch[1]) : undefined;
   const channelId = `tg_${username.toLowerCase()}`;

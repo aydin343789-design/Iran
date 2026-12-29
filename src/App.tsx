@@ -38,7 +38,6 @@ import {
 import { applyModeration, isOwner, ownerKeySet, OWNER_PUBKEYS } from './core/moderation';
 import {
   cloudDrainInbox,
-  cloudFetchAsset,
   cloudNotifyPush,
   cloudStoreEnvelope,
   cloudUploadAsset,
@@ -46,6 +45,10 @@ import {
   cloudPublishChannelMessage,
   cloudListChannelMessages,
   cloudListReels,
+  cyrusFetchMedia,
+  cyrusListFeed,
+  cyrusPublishEvent,
+  cyrusUploadMedia,
   resolveCloud,
 } from './core/cloud';
 import { claimNotificationEvent, requestNotificationPermission, setAppBadge, showSystemNotification } from './core/notifications';
@@ -127,7 +130,7 @@ import { UpdateNotice, type AppUpdateInfo } from './components/UpdateNotice';
 import { ConnectPanel } from './components/ConnectPanel';
 import { TelegramRoutesPanel } from './components/TelegramRoutesPanel';
 import { HelpContactModal } from './components/HelpContactModal';
-import { avatarToDataUrl, connectAddChannel, connectListSnapshot, connectRefreshChannel, detectConnectWorkerVersion, resolveChannelAvatars, type ConnectChannel, type ConnectPostsByChannel } from './core/connect';
+import { avatarRelayUrl, avatarToDataUrl, connectAddChannel, connectListSnapshot, connectRefreshChannel, detectConnectWorkerVersion, localConnectOrigin, resolveChannelAvatars, type ConnectChannel, type ConnectPostsByChannel } from './core/connect';
 import {
   channelsFromState,
   connectChatId,
@@ -173,7 +176,8 @@ import { BluetoothMeshClient, type BluetoothMeshSnapshot } from './core/bluetoot
 import { createSignedDtnBundle } from './core/dtnBundle';
 import { HybridTransportCoordinator } from './core/hybridTransport';
 import { LocalMeshRelayClient, type LocalRelaySnapshot } from './core/localMeshRelay';
-import { MESH_DEFAULT_HOP_LIMIT } from './core/meshRouter';
+import { createDeliveryReceipt, deriveNodeIdHex, MESH_DEFAULT_HOP_LIMIT } from './core/meshRouter';
+import { NativeMeshBridge } from './core/nativeMeshBridge';
 import { NostrRelayPool, verifyNostrEvent, type NostrPoolSnapshot } from './core/nostrRelay';
 import { PersistentDtnManager } from './core/persistentDtn';
 import { mapTransportToRoute, recordRouteLog, ROUTE_LABELS } from './core/routeLog';
@@ -186,11 +190,34 @@ const CYRUS_FEED_KEY = 'pasargad_cyrus_feed_v1';
 const CYRUS_REPORTS_KEY = 'pasargad_cyrus_reports_v1';
 let autoGuestBooted = false;
 
-function mergeCyrusRecords(prev: CyrusRecord[], incoming: CyrusRecord[], limit = 900) {
+function mergeCyrusRecords(prev: CyrusRecord[], incoming: CyrusRecord[], limit = 360) {
   if (!incoming.length) return prev;
+  const now = Date.now();
   const seen = new Set(prev.map((r) => r.meshId));
-  const fresh = incoming.filter((r) => !seen.has(r.meshId));
-  return fresh.length ? [...fresh, ...prev].slice(0, limit) : prev;
+  const fresh = incoming.filter((r) => {
+    if (seen.has(r.meshId)) return false;
+    if (r.event.type !== 'remove' && r.event.type !== 'profile' && 'expiresAt' in r.event && r.event.expiresAt <= now) {
+      return false;
+    }
+    return true;
+  });
+  if (!fresh.length) return prev;
+  const combined = [...fresh, ...prev];
+  if (combined.length <= limit) return combined;
+  // Keep all active posts & profiles prioritized so engagement bursts never evict reels/stories
+  const profiles: CyrusRecord[] = [];
+  const posts: CyrusRecord[] = [];
+  const rest: CyrusRecord[] = [];
+  for (const r of combined) {
+    if (r.event.type === 'profile') {
+      if (profiles.length < 100) profiles.push(r);
+    } else if (r.event.type === 'post') {
+      if (r.event.expiresAt > now && posts.length < 80) posts.push(r);
+    } else if (rest.length < Math.max(80, limit - profiles.length - posts.length)) {
+      rest.push(r);
+    }
+  }
+  return [...profiles, ...posts, ...rest];
 }
 
 function loadCachedRecords(): CyrusRecord[] {
@@ -374,6 +401,7 @@ export function App() {
   const bleRef = useRef<BluetoothMeshClient | null>(null);
   const dtnManagerRef = useRef<PersistentDtnManager | null>(null);
   if (!dtnManagerRef.current) dtnManagerRef.current = new PersistentDtnManager();
+  const nativeMeshBridgeRef = useRef<NativeMeshBridge | null>(null);
   const hybridRef = useRef<HybridTransportCoordinator | null>(null);
   if (!hybridRef.current) hybridRef.current = new HybridTransportCoordinator();
   const ingestRef = useRef<(wire: string, transport: TransportMode) => { ok: boolean; detail?: string; chatId?: string }>(() => ({ ok: false }));
@@ -396,7 +424,7 @@ export function App() {
   activeChatIdRef.current = activeChatId;
   const [mobileShowChat, setMobileShowChat] = useState(false);
   const [section, setSection] = useState<'chats' | 'cyrus' | 'connect' | 'routes' | 'studio'>(() => window.location.hash.startsWith('#studio') ? 'studio' : window.location.hash.startsWith('#routes') || window.location.hash.startsWith('#shield') ? 'routes' : window.location.hash.startsWith('#connect') ? 'connect' : window.location.hash.startsWith('#cyrus') ? 'cyrus' : 'chats');
-  const [cyrusTarget, setCyrusTarget] = useState(() => window.location.hash.match(/^#cyrus\/([a-f0-9]{24})$/)?.[1]);
+  const [cyrusTarget, setCyrusTarget] = useState(() => window.location.hash.match(/^#cyrus\/([a-zA-Z0-9_-]{3,80})$/)?.[1]);
   const [mesh, setMesh] = useState<LanMesh | null>(null);
   const [meshStatus, setMeshStatus] = useState<MeshSnapshot>(EMPTY_MESH);
   const [meshOpen, setMeshOpen] = useState(() => window.location.hash.startsWith('#mesh='));
@@ -726,12 +754,18 @@ export function App() {
 
   // Store channel pictures inside the vault, so they survive restarts and offline use.
   const hydrateAvatars = useCallback(async (channels: ConnectChannel[]) => {
+    const origin = localConnectOrigin();
     for (const channel of channels) {
-      if (!channel.avatarUrl && !channel.fallbackAvatarUrl) continue;
       const id = connectChatId(channel.id);
       const chat = stateRef.current?.chats.find((c) => c.id === id);
       if (!chat || chat.avatarUrl?.startsWith('data:')) continue;
-      const dataUrl = await avatarToDataUrl(channel.avatarUrl || '', channel.fallbackAvatarUrl);
+      const username = (channel.username || chat.channelHandle || channel.id.replace(/^tg_/i, '')).replace(/^@/, '').trim();
+      const localProxy = origin && username && !nativeBridge() ? avatarRelayUrl(origin, username) : undefined;
+      const primary = localProxy || channel.avatarUrl || channel.fallbackAvatarUrl || '';
+      const fallback = primary === channel.avatarUrl ? channel.fallbackAvatarUrl : channel.avatarUrl;
+      const extra = primary === channel.fallbackAvatarUrl ? undefined : channel.fallbackAvatarUrl;
+      if (!primary && !fallback && !extra) continue;
+      const dataUrl = await avatarToDataUrl(primary, fallback, extra);
       const cur = stateRef.current;
       if (!dataUrl || !cur) continue;
       const existing = cur.chats.find((c) => c.id === id);
@@ -777,6 +811,22 @@ export function App() {
     }
 
     if (!browserOnline || !navigator.onLine) return;
+    // Backfill missing avatars for any Telegram channels already stored in the vault
+    const missingAvatarChannels: ConnectChannel[] = (stateRef.current?.chats || [])
+      .filter((c) => c.connectChannelId && (c.channelHandle || c.connectChannelId) && !c.avatarUrl?.startsWith('data:'))
+      .map((c) => ({
+        id: c.connectChannelId!,
+        username: (c.channelHandle || c.connectChannelId!.replace(/^tg_/i, '')).replace(/^@/, ''),
+        title: c.title,
+        avatarUrl: c.avatarUrl && !c.avatarUrl.startsWith('data:') ? c.avatarUrl : undefined,
+        addedAt: c.lastMessageAt || Date.now(),
+        status: 'active' as const,
+        postCount: (stateRef.current?.messages[c.id] || []).length,
+      }));
+    if (missingAvatarChannels.length > 0) {
+      void hydrateAvatars(missingAvatarChannels);
+    }
+
     const { url } = resolveCloud(current.settings || { cloudUrl: '', vapidKey: '' });
     if (!url) return;
     let cancelled = false;
@@ -786,7 +836,7 @@ export function App() {
       })
       .catch(() => {});
     return () => { cancelled = true; };
-  }, [applyConnectSnapshot, browserOnline, locked, state?.identity?.id, state?.settings?.cloudUrl]);
+  }, [applyConnectSnapshot, hydrateAvatars, browserOnline, locked, state?.identity?.id, state?.settings?.cloudUrl]);
 
   useEffect(() => {
     const onHash = () => {
@@ -803,7 +853,7 @@ export function App() {
         return;
       }
       if (window.location.hash.startsWith('#cyrus')) {
-        setCyrusTarget(window.location.hash.match(/^#cyrus\/([a-f0-9]{24})$/)?.[1]);
+        setCyrusTarget(window.location.hash.match(/^#cyrus\/([a-zA-Z0-9_-]{3,80})$/)?.[1]);
         setSection('cyrus');
         return;
       }
@@ -841,6 +891,8 @@ export function App() {
   }, [state?.passcodeEnabled, state?.settings?.autoLockMinutes]);
 
   const markDelivered = useCallback((envelopeId: string, verifiedMesh = false) => {
+    // Only mark persistent DTN outbox delivered when an actual ACK reached markDelivered
+    dtnManagerRef.current?.markOutboxAttempt(envelopeId, verifiedMesh ? 'bluetooth' : 'dtn', true);
     setState((prev) => {
       if (!prev) return prev;
       let changed = false;
@@ -860,10 +912,35 @@ export function App() {
 
   const acknowledgeMesh = useCallback(async (identity: LocalIdentity, envelopeId: string, target: string, assetId?: string) => {
     const currentMesh = meshRef.current;
-    if (!currentMesh || (assetId && !await currentMesh.storage.get(assetId))) return;
-    if (assetId) await currentMesh.storage.pin(assetId);
-    const receipt = signMeshReceipt(identity, envelopeId, target);
-    await currentMesh.publish(await makeMeshItem('receipt', new Blob([JSON.stringify(receipt)])));
+    if (currentMesh && (!assetId || await currentMesh.storage.get(assetId))) {
+      if (assetId) await currentMesh.storage.pin(assetId);
+      const receipt = signMeshReceipt(identity, envelopeId, target);
+      await currentMesh.publish(await makeMeshItem('receipt', new Blob([JSON.stringify(receipt)])));
+    }
+    const nativeMesh = nativeMeshBridgeRef.current;
+    if (nativeMesh && nativeMesh.getSnapshot().available) {
+      const signedAck = createDeliveryReceipt({
+        frame: {
+          v: 1,
+          sourceNodeId: target.slice(0, 8),
+          targetNodeId: deriveNodeIdHex(identity.ed25519Public),
+          packetId: envelopeId,
+          hopStart: 1,
+          hopLimit: 1,
+          ttlExpiresAt: Date.now() + 60_000,
+          payloadB64: '',
+          senderPubKey: '',
+          signature: '',
+          hopTrace: [],
+        },
+        recipientNodeId: deriveNodeIdHex(identity.ed25519Public),
+        recipientEd25519Public: identity.ed25519Public,
+        recipientEd25519Private: identity.ed25519Private,
+        hopsTaken: 1,
+        medium: 'ble-gatt',
+      });
+      void nativeMesh.sendSignedAck(signedAck);
+    }
   }, []);
 
   const ingest = useCallback(
@@ -1350,7 +1427,7 @@ export function App() {
       },
       cloudFetch: (ref, onProgress, signal) => {
         const { url } = resolveCloud(stateRef.current?.settings || { cloudUrl: '', vapidKey: '' });
-        return url ? cloudFetchAsset(url, ref, onProgress, signal) : Promise.resolve(null);
+        return cyrusFetchMedia(url, ref, onProgress, signal);
       },
     }, () => ownerKeySet(stateRef.current));
     netRef.current = net;
@@ -1385,7 +1462,25 @@ export function App() {
         cipher: 'Double Ratchet',
         detail: stored ? 'در صندوق آفلاین ورکر ذخیره شد + اعلان پوش' : 'ذخیره در ورکر ناموفق بود',
       });
-      if (stored) void cloudNotifyPush(url, cur.identity, contact.ed25519Public);
+      if (stored) {
+        // Cloud mailbox accepted the sealed ciphertext -> clear stuck clock icon
+        setState((prev) => {
+          if (!prev) return prev;
+          let changed = false;
+          const messages: Record<string, ChatMessage[]> = {};
+          for (const [cid, list] of Object.entries(prev.messages)) {
+            messages[cid] = list.map((m) => {
+              if (m.outgoing && m.proof?.envelopeId === envelopeId && m.status === 'queued') {
+                changed = true;
+                return { ...m, status: 'relayed' };
+              }
+              return m;
+            });
+          }
+          return changed ? { ...prev, messages } : prev;
+        });
+        void cloudNotifyPush(url, cur.identity, contact.ed25519Public);
+      }
     } catch {
       recordRouteLog({
         direction: 'send',
@@ -1565,8 +1660,8 @@ export function App() {
   useEffect(() => {
     const timer = window.setTimeout(() => {
       try {
-        const keep = cyrusRecords.filter((r) => r.event.type !== 'like' || r.event.active).slice(0, 900);
-        localStorage.setItem(CYRUS_FEED_KEY, JSON.stringify(capBySize(keep, 300_000)));
+        const keep = cyrusRecords.filter((r) => r.event.type !== 'like' || r.event.active).slice(0, 120);
+        localStorage.setItem(CYRUS_FEED_KEY, JSON.stringify(capBySize(keep, 180_000)));
       } catch { /* storage full — feed cache is optional */ }
     }, 1200);
     return () => window.clearTimeout(timer);
@@ -1780,6 +1875,17 @@ export function App() {
             ingest(ev.content, 'relay');
           }
         },
+        onCyrusEvent: (id, wire) => {
+          void readCyrusRecord({
+            id,
+            kind: 'social',
+            bytes: wire.length,
+            expiresAt: Date.now() + 60_000,
+            body: new Blob([wire], { type: 'application/json' }),
+          }).then((record) => {
+            if (record) setCyrusRecords((prev) => mergeCyrusRecords(prev, [record]));
+          });
+        },
       });
     }
     localRelayRef.current.setNodeId(myIdentityId);
@@ -1831,6 +1937,28 @@ export function App() {
       bleRef.current = null;
     };
   }, []);
+
+  // Native Android BLE GATT & Wi-Fi Direct bridge -> MeshStorage + PersistentDtnManager + E2EE signed ACK
+  useEffect(() => {
+    const dtnManager = dtnManagerRef.current;
+    if (!dtnManager) return;
+    const bridge = new NativeMeshBridge({
+      dtnManager,
+      getStorage: () => meshRef.current?.storage,
+      onIncomingWire: (wire, transport) => {
+        ingestRef.current(wire, transport);
+      },
+      onVerifiedDeliveryAck: (packetId) => {
+        markDelivered(packetId, true);
+      },
+    });
+    nativeMeshBridgeRef.current = bridge;
+    bridge.start();
+    return () => {
+      bridge.stop();
+      if (nativeMeshBridgeRef.current === bridge) nativeMeshBridgeRef.current = null;
+    };
+  }, [markDelivered]);
 
   // BroadcastChannel bus for instant same-browser multi-tab delivery & nearby discovery
   useEffect(() => {
@@ -2135,7 +2263,26 @@ export function App() {
             payloadKind,
             sizeBytes: proof.totalBytes,
             cipher: `${cipherLabel} · BLE`,
+            detail: ok ? 'ارسال BLE موفق — در انتظار ACK امضاشده' : 'خطا در ارسال BLE',
           });
+        });
+      }
+
+      // Native Android BLE/Wi-Fi Direct + PersistentDtnManager keep-until-ack outbox
+      if (nativeMeshBridgeRef.current) {
+        void nativeMeshBridgeRef.current.enqueueAndSend({
+          envelopeId: proof.envelopeId,
+          mailboxTag: proof.mailboxTag,
+          wirePacket: proof.wirePacket,
+          priority: 2,
+        });
+      } else {
+        dtnManagerRef.current?.enqueueOutbox({
+          envelopeId: proof.envelopeId,
+          mailboxTag: proof.mailboxTag,
+          wire: proof.wirePacket,
+          priority: 2,
+          policy: 'keep-until-ack',
         });
       }
 
@@ -3111,16 +3258,29 @@ export function App() {
     return () => { cancelled = true; botPollRef.current = () => {}; window.clearInterval(timer); };
   }, [browserOnline, locked, state?.identity?.id, state?.settings?.botConfigs, state?.settings?.botToken]);
 
+  const syncCyrusPublicFeed = useCallback(async () => {
+    if (!navigator.onLine) return;
+    const { records } = await cyrusListFeed(0, 300);
+    if (records.length) {
+      setCyrusRecords((prev) => mergeCyrusRecords(prev, records));
+    }
+    const { url } = resolveCloud(stateRef.current?.settings || { cloudUrl: '', vapidKey: '' });
+    if (url && section === 'cyrus') {
+      const workerReels = await cloudListReels(url, 50).catch(() => []);
+      if (workerReels.length) setCyrusRecords((prev) => mergeCyrusRecords(prev, workerReels));
+    }
+  }, [section]);
+
   useEffect(() => {
-    if (section !== 'cyrus' || !state?.identity || !navigator.onLine) return;
-    const { url } = resolveCloud(state.settings || { cloudUrl: '', vapidKey: '' });
-    if (!url) return;
+    if (!state?.identity || locked || !navigator.onLine) return;
     let cancelled = false;
-    void cloudListReels(url, 50).then((records) => {
-      if (!cancelled && records.length) setCyrusRecords((prev) => mergeCyrusRecords(prev, records));
-    });
-    return () => { cancelled = true; };
-  }, [section, relayStatus.connected, state?.settings?.cloudUrl]);
+    void syncCyrusPublicFeed();
+    if (section !== 'cyrus') return () => { cancelled = true; };
+    const timer = window.setInterval(() => {
+      if (!cancelled) void syncCyrusPublicFeed();
+    }, 15_000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [section, locked, state?.identity?.id, relayStatus.connected, state?.settings?.cloudUrl, syncCyrusPublicFeed]);
 
   // Pull channel packets missed while MQTT was unavailable. Each packet is still
   // verified by ingest/verifyChannelPost before it can enter the local state.
@@ -3417,17 +3577,34 @@ export function App() {
       me === record.issuer ? cyrusRecordsRef.current.filter((r) => r.issuer === record.issuer) : [], [record]);
     setCyrusRecords((prev) => mergeCyrusRecords(prev, [record]));
     netRef.current?.publishRecord(record, myRecords);
-    if (record.event.type === 'post' && record.event.format === 'reel') {
+    // Persist EVERY signed Iranstagram event (profile, reel, story, like, follow, comment, remove)
+    // to our shared public feed so everyone sees all posts/stories/followers/likes/comments.
+    const wirePromise = item.body.text().catch(() => '');
+    void wirePromise.then((wire) => {
+      if (wire) void cyrusPublishEvent(wire).catch(() => false);
+    });
+    if (record.event.type === 'post') {
       const post = record.event;
       netRef.current?.registerAsset(post.asset, post.mime);
       relayRef.current?.addSubscription(cyrusTopics.commentSub({ author: record.issuer, postId: post.id }));
       const cur = stateRef.current;
       const { url } = resolveCloud(cur?.settings || { cloudUrl: '', vapidKey: '' });
-      if (cur?.identity && url && cur.settings.cloudUploadReels !== false && navigator.onLine) {
+      if (cur?.identity && navigator.onLine) {
+        const actor = cur.identity;
         const asset = await mesh.storage.get(post.asset.id).catch(() => undefined);
         if (asset) {
-          const uploaded = await cloudUploadAsset(url, cur.identity, post.asset, asset, post.mime).catch(() => false);
-          if (uploaded) await cloudPublishReel(url, cur.identity, record, item).catch(() => false);
+          // Upload encrypted BOTH reels AND 24h stories to our server so everyone can watch them
+          const ttlMs = Math.max(60_000, post.expiresAt - Date.now());
+          void cyrusUploadMedia(actor, post.asset, asset, post.mime, ttlMs).catch(() => false);
+          // Best-effort backup mirror on configured external cloud worker for reels
+          if (post.format === 'reel' && url && cur.settings.cloudUploadReels !== false) {
+            void cloudUploadAsset(url, actor, post.asset, asset, post.mime)
+              .then((uploaded) => {
+                if (uploaded) return cloudPublishReel(url, actor, record, item);
+                return false;
+              })
+              .catch(() => false);
+          }
         }
       }
     }
@@ -3540,6 +3717,7 @@ export function App() {
           onLibrary={updateCyrus}
           onRecord={publishCyrus}
           onMesh={() => setMeshOpen(true)}
+          onRefreshFeed={() => { void syncCyrusPublicFeed(); }}
           notify={notify}
           chats={state.chats}
           contacts={state.contacts}
@@ -3783,6 +3961,11 @@ export function App() {
           isPeerTyping={aiBusy && Boolean(activeChat?.aiAssistant)}
           onBack={closeChat}
           onSendMessage={sendMessage}
+          onOpenCyrus={(postId) => {
+            setCyrusTarget(postId);
+            window.location.hash = postId ? `cyrus/${postId}` : 'cyrus';
+            navigate('cyrus');
+          }}
           onRefreshChannel={refreshConnectChannel}
           onSubscribeChannel={(cid) => handleToggleSubscribeChannel(cid, true)}
           onDeleteMessage={(chatId, msgId) =>

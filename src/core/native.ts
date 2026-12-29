@@ -73,6 +73,14 @@ export interface NativeProtocolInfo {
   macAndRssiExposure: boolean;
 }
 
+export interface NativeRadioPermissions {
+  bluetooth: boolean;
+  wifiDirect: boolean;
+  notifications: boolean;
+  foregroundService: boolean;
+  sdk: number;
+}
+
 export interface NativeDownloadSource { url: string; method?: string; headers?: Record<string, string>; body?: string }
 export interface NativeSavedFile { path: string; uri?: string; mimeType?: string }
 
@@ -82,6 +90,10 @@ interface PasargadNativeApi {
   rotateEphemeralId(): Promise<{ ephemeralId: string }>;
   checkNotificationPermission(): Promise<{ granted: boolean }>;
   requestNotificationPermission(): Promise<{ granted: boolean }>;
+  checkRadioPermissions(): Promise<NativeRadioPermissions>;
+  requestBluetoothPermissions(): Promise<{ granted: boolean }>;
+  requestWifiDirectPermissions(): Promise<{ granted: boolean }>;
+  getPendingOutboxCount(): Promise<{ count: number }>;
   showNotification(options: {
     title: string;
     body: string;

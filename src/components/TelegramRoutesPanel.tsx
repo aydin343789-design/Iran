@@ -98,26 +98,46 @@ export function TelegramRoutesPanel({ settings, relayLive, onAddTelegramChannel,
     try {
       const t0 = performance.now();
       const healthUrl = cloud || (typeof window !== 'undefined' ? window.location.origin : '');
-      const [health, tg] = await Promise.all([
-        healthUrl
-          ? cloudHealth(healthUrl)
-              .then((h) => (h ? { ok: true, version: h.version, latencyMs: Math.max(1, Math.round(performance.now() - t0)) } : { ok: false, latencyMs: Math.max(1, Math.round(performance.now() - t0)) }))
-              .catch(() => ({ ok: false, latencyMs: Math.max(1, Math.round(performance.now() - t0)) }))
-          : Promise.resolve(null),
-        connectProbeRoutes(cloud, 'telegram').catch(() => null),
-      ]);
-      setRelayHealth(health);
-      if (tg?.routes) {
-        setTelegramRoutes(tg.routes);
-      } else if (!nativeBridge()) {
-        // Fallback probe through our same-origin non-VPN server route.
-        try {
-          const res = await fetch(`/api/v1/connect/routes?username=telegram`, { credentials: 'omit' });
-          const body = (await res.json()) as { routes?: ConnectRouteProbe[] };
-          if (Array.isArray(body.routes)) setTelegramRoutes(body.routes);
-        } catch { /* keep existing list */ }
-      }
-      notify(tg?.routes?.some((r) => r.ok) ? 'مسیرهای بدون فیلتر تلگرام آزمون و رتبه‌بندی شدند.' : 'آزمون مسیرهای تلگرام و رله انجام شد.');
+      const healthPromise = healthUrl
+        ? cloudHealth(healthUrl)
+            .then((h) => {
+              const res = h
+                ? { ok: true, version: h.version, latencyMs: Math.max(1, Math.round(performance.now() - t0)) }
+                : { ok: false, latencyMs: Math.max(1, Math.round(performance.now() - t0)) };
+              setRelayHealth(res);
+              return res;
+            })
+            .catch(() => {
+              const res = { ok: false, latencyMs: Math.max(1, Math.round(performance.now() - t0)) };
+              setRelayHealth(res);
+              return res;
+            })
+        : Promise.resolve(null);
+
+      const tgPromise = (async () => {
+        const tg = await connectProbeRoutes(cloud, 'telegram').catch(() => null);
+        if (tg?.routes?.length) {
+          setTelegramRoutes(tg.routes);
+          return tg.routes;
+        }
+        if (!nativeBridge()) {
+          try {
+            const res = await fetch(`/api/v1/connect/routes?username=telegram`, {
+              credentials: 'omit',
+              signal: AbortSignal.timeout(4500),
+            });
+            const body = (await res.json()) as { routes?: ConnectRouteProbe[] };
+            if (Array.isArray(body.routes)) {
+              setTelegramRoutes(body.routes);
+              return body.routes;
+            }
+          } catch { /* keep existing list */ }
+        }
+        return [];
+      })();
+
+      const [, routesResult] = await Promise.all([healthPromise, tgPromise]);
+      notify(routesResult.some((r) => r.ok) ? 'مسیرهای بدون فیلتر تلگرام آزمون و رتبه‌بندی شدند.' : 'آزمون مسیرهای تلگرام و رله انجام شد.');
     } finally {
       setRouteProbing(false);
     }
@@ -214,12 +234,18 @@ export function TelegramRoutesPanel({ settings, relayLive, onAddTelegramChannel,
             </div>
             <div className="shield-list">
               <div className={`shield-row ${relayLive ? 'is-ok' : ''}`}>
-                <div><strong>رله‌های موازی MQTT (EMQX + HiveMQ + Mosquitto)</strong><div className="text-[11px] opacity-75" dir="ltr">wss://broker.emqx.io · wss://broker.hivemq.com · wss://test.mosquitto.org</div></div>
+                <div><strong>رله‌های موازی MQTT (EMQX + HiveMQ + Mosquitto)</strong><div className="text-[11px] opacity-75">اتصال رمزنگاری‌شدهٔ هم‌زمان چندمسیره</div></div>
                 <span className={`shield-badge ${relayLive ? 'ok' : 'warn'}`}>{relayLive ? 'متصل' : 'در حال اتصال'}</span>
               </div>
               {relayHealth && (
                 <div className={`shield-row ${relayHealth.ok ? 'is-ok' : 'is-fail'}`}>
-                  <div><strong>رلهٔ ابری Cloudflare (Connect + صندوق آفلاین + ربات)</strong><div className="text-[11px] opacity-75" dir="ltr">{cloud || 'هم‌دامنه'} {relayHealth.version ? `· v${relayHealth.version}` : ''}</div></div>
+                  <div>
+                    <strong>رلهٔ ابری (Connect + صندوق آفلاین + ربات)</strong>
+                    <div className="text-[11px] opacity-75">
+                      {relayHealth.ok ? 'سرور رلهٔ ابری فعال است' : 'سرور رله موقتاً در دسترس نیست'}
+                      {relayHealth.version ? ` · نسخهٔ ${relayHealth.version}` : ''}
+                    </div>
+                  </div>
                   <span className={`shield-badge ${relayHealth.ok ? 'ok' : 'warn'}`} dir="ltr">{relayHealth.ok ? `${relayHealth.latencyMs} ms` : 'ناموفق'}</span>
                 </div>
               )}

@@ -81,14 +81,14 @@ async function call(url: string, path: string, body: unknown, timeoutMs = 8000, 
 }
 
 export async function cloudHealth(url: string) {
-  const res = await call(normalizeCloudUrl(url), '/api/v1/health', null, 6000, 'GET');
+  const res = await call(normalizeCloudUrl(url), '/api/v1/health', null, 4000, 'GET');
   if (!res || !res.ok) return null;
   try { return await res.json() as { ok: boolean; push: boolean; version: string }; } catch { return null; }
 }
 
 /** Queue a sealed DM for an offline peer. The wire is opaque ciphertext. */
 export async function cloudStoreEnvelope(url: string, recipientEdPub: string, envelopeId: string, wire: string) {
-  const res = await call(url, '/api/v1/inbox/store', { box: inboxIdFor(recipientEdPub), id: envelopeId, wire }, 10_000);
+  const res = await call(url, '/api/v1/inbox/store', { box: inboxIdFor(recipientEdPub), id: envelopeId, wire }, 6000);
   return Boolean(res?.ok);
 }
 
@@ -269,4 +269,170 @@ export function cloudFetcher(url: string) {
 
 export function shortInboxId(id: string) {
   return bytesToHex(base64UrlToBytes(id), 3);
+}
+
+/** Same-origin server URL for public Iranstagram feed & encrypted media sync. */
+export function localCyrusOrigin(): string {
+  if (
+    typeof window !== 'undefined' &&
+    window.location?.origin &&
+    window.location.origin !== 'null' &&
+    /^https?:\/\//i.test(window.location.origin) &&
+    !/^https?:\/\/localhost\/?$/i.test(window.location.origin)
+  ) {
+    return window.location.origin;
+  }
+  return '';
+}
+
+function cyrusBases(fallbackCloudUrl: string): string[] {
+  const local = localCyrusOrigin();
+  const remote = normalizeCloudUrl(fallbackCloudUrl);
+  const out: string[] = [];
+  if (local) out.push(local);
+  if (remote && remote !== local) out.push(remote);
+  return out;
+}
+
+/** Publish ANY signed Iranstagram record (profile, reel, story, like, follow, comment, remove) to the shared public feed. */
+export async function cyrusPublishEvent(wire: string): Promise<boolean> {
+  const origin = localCyrusOrigin();
+  if (!origin || !wire) return false;
+  const res = await call(origin, '/api/v1/cyrus/events', { wire }, 6000);
+  return Boolean(res?.ok);
+}
+
+/** Fetch and cryptographically verify public Iranstagram events (profiles, reels, 24h stories, follows, likes, comments). */
+export async function cyrusListFeed(since = 0, limit = 250): Promise<{ records: CyrusRecord[]; serverTime: number }> {
+  const origin = localCyrusOrigin();
+  if (!origin) return { records: [], serverTime: 0 };
+  const qs = since > 0
+    ? `?since=${Math.max(0, Math.floor(since))}&limit=${Math.min(400, Math.max(1, limit))}`
+    : `?limit=${Math.min(400, Math.max(1, limit))}`;
+  const res = await call(origin, `/api/v1/cyrus/feed${qs}`, null, 6500, 'GET');
+  if (!res?.ok) return { records: [], serverTime: 0 };
+  try {
+    const data = (await res.json()) as {
+      ok?: boolean;
+      serverTime?: number;
+      events?: Array<{ id?: string; wire?: string }>;
+    };
+    const records = await Promise.all(
+      (data.events || []).map(async (row) => {
+        if (!row.wire || !row.id) return null;
+        return readCyrusRecord({
+          id: row.id,
+          kind: 'social',
+          bytes: row.wire.length,
+          expiresAt: Date.now() + 60_000,
+          body: new Blob([row.wire], { type: 'application/json' }),
+        });
+      })
+    );
+    return {
+      records: records.filter((r): r is CyrusRecord => Boolean(r)),
+      serverTime: Number(data.serverTime || 0),
+    };
+  } catch {
+    return { records: [], serverTime: 0 };
+  }
+}
+
+/** Upload an encrypted reel OR story asset to our server so everyone can play it even when the author is offline. */
+export async function cyrusUploadMedia(
+  identity: LocalIdentity,
+  ref: LargeMediaReference,
+  item: MeshItem,
+  mime: string,
+  ttlMs?: number,
+  onProgress?: (n: number) => void,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const origin = localCyrusOrigin();
+  if (!origin || item.bytes <= 0 || item.bytes > 25 * 1024 * 1024) return false;
+  const total = Math.ceil(item.bytes / CYRUS_MEDIA_PIECE);
+  if (total <= 0 || total > 512) return false;
+  const init = await call(
+    origin,
+    '/api/v1/cyrus/media/init',
+    { ...auth(identity), id: ref.id, size: item.bytes, total, mime, ttlMs },
+    8000,
+  );
+  if (!init?.ok) return false;
+  let done = 0;
+  const uploadOne = async (index: number) => {
+    if (signal?.aborted) return false;
+    const start = index * CYRUS_MEDIA_PIECE;
+    const bytes = await item.body.slice(start, Math.min(item.bytes, start + CYRUS_MEDIA_PIECE)).arrayBuffer();
+    const params = new URLSearchParams(auth(identity) as unknown as Record<string, string>);
+    const res = await fetch(`${origin}/api/v1/cyrus/media/${ref.id}/${index}?${params}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: bytes,
+      signal,
+      credentials: 'omit',
+    }).catch(() => null);
+    done += 1;
+    onProgress?.(done / total);
+    return Boolean(res?.ok);
+  };
+  for (let i = 0; i < total; i += 3) {
+    const batch = await Promise.all(
+      [uploadOne(i), uploadOne(i + 1), uploadOne(i + 2)].slice(0, Math.min(3, total - i)),
+    );
+    if (batch.includes(false)) return false;
+  }
+  return true;
+}
+
+/** Download an encrypted reel or story from our same-origin server first, then fallback to external cloud worker. */
+export async function cyrusFetchMedia(
+  fallbackCloudUrl: string,
+  ref: LargeMediaReference,
+  onProgress: (n: number) => void,
+  signal?: AbortSignal,
+): Promise<Blob | null> {
+  const origin = localCyrusOrigin();
+  if (origin) {
+    const metaRes = await call(origin, `/api/v1/cyrus/media/${ref.id}/meta`, null, 4500, 'GET');
+    if (metaRes?.ok) {
+      let meta: { size?: number; total?: number } | null = null;
+      try { meta = (await metaRes.json()) as { size?: number; total?: number }; } catch { meta = null; }
+      if (meta && meta.size === encryptedAssetSize(ref) && Number.isSafeInteger(meta.total) && (meta.total || 0) > 0) {
+        const total = meta.total!;
+        const parts: Array<ArrayBuffer | null> = new Array(total).fill(null);
+        let done = 0;
+        const fetchPart = async (index: number) => {
+          if (signal?.aborted) return false;
+          const res = await fetch(`${origin}/api/v1/cyrus/media/${ref.id}/${index}`, {
+            signal,
+            credentials: 'omit',
+          }).catch(() => null);
+          if (!res?.ok) return false;
+          const bytes = await res.arrayBuffer().catch(() => null);
+          if (!bytes) return false;
+          parts[index] = bytes;
+          done += 1;
+          onProgress(done / total);
+          return true;
+        };
+        let ok = true;
+        for (let i = 0; i < total; i += 3) {
+          const results = await Promise.all(
+            [fetchPart(i), fetchPart(i + 1), fetchPart(i + 2)].slice(0, Math.min(3, total - i)),
+          );
+          if (results.includes(false)) { ok = false; break; }
+        }
+        if (ok && !parts.some((p) => !p)) {
+          return new Blob(parts as ArrayBuffer[], { type: 'application/octet-stream' });
+        }
+      }
+    }
+  }
+  const bases = cyrusBases(fallbackCloudUrl).filter((b) => b !== origin);
+  for (const base of bases) {
+    const blob = await cloudFetchAsset(base, ref, onProgress, signal);
+    if (blob) return blob;
+  }
+  return null;
 }

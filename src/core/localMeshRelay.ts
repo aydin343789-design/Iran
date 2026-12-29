@@ -71,6 +71,7 @@ export class LocalMeshRelayClient {
       onBlindEnvelope?: (topic: string, id: string, wire: string) => void;
       onDtnBundle?: (bundle: DtnBundle) => void;
       onNostrEvent?: (event: NostrEvent) => void;
+      onCyrusEvent?: (id: string, wire: string) => void;
     }
   ) {
     this.myNodeId = nodeIdHex.slice(0, 8);
@@ -306,6 +307,13 @@ export class LocalMeshRelayClient {
 
       if (op === 'nostr_event' && msg.event) {
         this.handlers.onNostrEvent?.(msg.event as NostrEvent);
+        return;
+      }
+
+      if (op === 'cyrus_event') {
+        const id = String(msg.id || '');
+        const wire = String(msg.wire || '');
+        if (id && wire) this.handlers.onCyrusEvent?.(id, wire);
         return;
       }
 

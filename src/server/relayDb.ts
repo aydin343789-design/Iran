@@ -59,6 +59,184 @@ export const RELAY_MAX_TTL_MS = 31 * 24 * 60 * 60 * 1000;
 export const RELAY_MAILBOX_MAX_PER_TOPIC = 80;
 export const RELAY_ENVELOPE_TTL_MS = 48 * 60 * 60 * 1000;
 export const RELAY_MAX_WIRE_BYTES = 64 * 1024;
+export const CYRUS_SERVER_MAX_EVENTS = 5000;
+export const CYRUS_SERVER_MAX_MEDIA_BYTES = 25 * 1024 * 1024; // 25 MiB per reel/story
+const CYRUS_PUBLIC_KEY_RE = /^[A-Za-z0-9_-]{43}$/;
+const CYRUS_POST_ID_RE = /^[a-f0-9]{24}$/;
+const CYRUS_ASSET_ID_RE = /^[a-f0-9]{64}$/;
+const CYRUS_STORY_TTL = 24 * 60 * 60 * 1000;
+const CYRUS_REEL_TTL = 30 * CYRUS_STORY_TTL;
+const CYRUS_SAMPLES = new Set(['sample-takht', 'sample-damavand', 'sample-garden']);
+
+function isCyrusProfileObj(value: unknown): boolean {
+  const p = value as Record<string, unknown> | null;
+  if (!p || typeof p !== 'object') return false;
+  if (typeof p.name !== 'string' || !p.name.trim() || p.name.length > 54) return false;
+  if (typeof p.bio !== 'string' || p.bio.length > 240) return false;
+  if (typeof p.username !== 'string' || !/^[a-z0-9._]{3,28}$/.test(p.username)) return false;
+  if (p.avatar !== undefined) {
+    if (
+      typeof p.avatar !== 'string' ||
+      p.avatar.length > 22_000 ||
+      !/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(p.avatar)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isCyrusTargetObj(value: unknown): value is { author: string; postId: string } {
+  const t = value as Record<string, unknown> | null;
+  if (!t || typeof t !== 'object') return false;
+  if (typeof t.author !== 'string' || typeof t.postId !== 'string') return false;
+  if (t.author === 'pasargad-collection') return CYRUS_SAMPLES.has(t.postId);
+  return CYRUS_PUBLIC_KEY_RE.test(t.author) && CYRUS_POST_ID_RE.test(t.postId);
+}
+
+/** Server-side cryptographic verification for public Iranstagram (Cyrus) signed records. */
+export function verifyCyrusWire(
+  wire: string,
+  now = Date.now()
+):
+  | {
+      ok: true;
+      id: string;
+      issuer: string;
+      eventType: string;
+      postId: string | null;
+      targetKey: string | null;
+      createdAt: number;
+      expiresAt: number;
+    }
+  | { ok: false; reason: string } {
+  if (!wire || typeof wire !== 'string' || wire.length > 128 * 1024) {
+    return { ok: false, reason: 'INVALID_SIZE' };
+  }
+  let outer: { data?: unknown; sig?: unknown };
+  try {
+    outer = JSON.parse(wire) as { data?: unknown; sig?: unknown };
+  } catch {
+    return { ok: false, reason: 'BAD_JSON' };
+  }
+  if (typeof outer.data !== 'string' || typeof outer.sig !== 'string') {
+    return { ok: false, reason: 'BAD_ENVELOPE' };
+  }
+  let parsed: { issuer?: unknown; event?: Record<string, unknown> };
+  try {
+    parsed = JSON.parse(outer.data) as { issuer?: unknown; event?: Record<string, unknown> };
+  } catch {
+    return { ok: false, reason: 'BAD_DATA' };
+  }
+  const issuer = parsed.issuer;
+  const e = parsed.event;
+  if (typeof issuer !== 'string' || !CYRUS_PUBLIC_KEY_RE.test(issuer) || !e || typeof e !== 'object') {
+    return { ok: false, reason: 'BAD_ISSUER' };
+  }
+  const createdAt = e.createdAt;
+  if (typeof createdAt !== 'number' || !Number.isSafeInteger(createdAt) || createdAt < 0 || createdAt > now + 120_000) {
+    return { ok: false, reason: 'BAD_TIMESTAMP' };
+  }
+  const eventType = String(e.type || '');
+  let postId: string | null = null;
+  let targetKey: string | null = null;
+  let expiresAt = createdAt + CYRUS_REEL_TTL;
+
+  if (eventType === 'profile') {
+    if (!isCyrusProfileObj(e.profile)) return { ok: false, reason: 'BAD_PROFILE' };
+    expiresAt = createdAt + 365 * CYRUS_STORY_TTL;
+  } else if (eventType === 'like') {
+    if (typeof e.active !== 'boolean' || !isCyrusTargetObj(e.target)) return { ok: false, reason: 'BAD_LIKE' };
+    targetKey = `${e.target.author}:${e.target.postId}`;
+  } else if (eventType === 'follow') {
+    if (typeof e.active !== 'boolean' || typeof e.targetAuthor !== 'string' || !CYRUS_PUBLIC_KEY_RE.test(e.targetAuthor)) {
+      return { ok: false, reason: 'BAD_FOLLOW' };
+    }
+    targetKey = e.targetAuthor;
+    expiresAt = createdAt + 365 * CYRUS_STORY_TTL;
+  } else if (eventType === 'remove') {
+    if (typeof e.id !== 'string' || !CYRUS_POST_ID_RE.test(e.id)) return { ok: false, reason: 'BAD_REMOVE' };
+    postId = e.id;
+  } else if (eventType === 'remove-comment') {
+    if (typeof e.id !== 'string' || !CYRUS_POST_ID_RE.test(e.id) || !isCyrusTargetObj(e.target)) {
+      return { ok: false, reason: 'BAD_REMOVE_COMMENT' };
+    }
+    postId = e.id;
+    targetKey = `${e.target.author}:${e.target.postId}`;
+  } else if (eventType === 'comment') {
+    if (
+      typeof e.id !== 'string' ||
+      !CYRUS_POST_ID_RE.test(e.id) ||
+      !isCyrusTargetObj(e.target) ||
+      !isCyrusProfileObj(e.profile) ||
+      typeof e.text !== 'string' ||
+      !e.text.trim() ||
+      e.text.length > 500
+    ) {
+      return { ok: false, reason: 'BAD_COMMENT' };
+    }
+    postId = e.id;
+    targetKey = `${e.target.author}:${e.target.postId}`;
+  } else if (eventType === 'post') {
+    const format = e.format;
+    const mime = e.mime;
+    const asset = e.asset as Record<string, unknown> | undefined;
+    const expectedTtl = format === 'reel' ? CYRUS_REEL_TTL : format === 'story' ? CYRUS_STORY_TTL : -1;
+    if (
+      expectedTtl < 0 ||
+      typeof e.id !== 'string' ||
+      !CYRUS_POST_ID_RE.test(e.id) ||
+      !isCyrusProfileObj(e.profile) ||
+      typeof e.caption !== 'string' ||
+      e.caption.length > 480 ||
+      typeof mime !== 'string' ||
+      !( /^video\/(?:mp4|webm|quicktime|ogg)$/.test(mime) || /^image\/(?:jpeg|png|webp|gif)$/.test(mime) ) ||
+      typeof e.cover !== 'string' ||
+      e.cover.length > 39_000 ||
+      !/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(e.cover) ||
+      !asset ||
+      typeof asset.id !== 'string' ||
+      !CYRUS_ASSET_ID_RE.test(asset.id) ||
+      e.expiresAt !== createdAt + expectedTtl
+    ) {
+      return { ok: false, reason: 'BAD_POST' };
+    }
+    if (e.expiresAt <= now) return { ok: false, reason: 'EXPIRED_POST' };
+    postId = e.id;
+    expiresAt = e.expiresAt as number;
+  } else {
+    return { ok: false, reason: 'UNKNOWN_EVENT_TYPE' };
+  }
+
+  try {
+    const valid = ed25519.verify(
+      base64UrlToBytes(outer.sig),
+      utf8ToBytes(`pasargad-cyrus-v1:${outer.data}`),
+      base64UrlToBytes(issuer)
+    );
+    if (!valid) return { ok: false, reason: 'INVALID_SIGNATURE' };
+  } catch {
+    return { ok: false, reason: 'INVALID_SIGNATURE' };
+  }
+
+  const id = `srv-${bytesToHex(sha256(utf8ToBytes(wire)), 16)}`;
+  return { ok: true, id, issuer, eventType, postId, targetKey, createdAt, expiresAt };
+}
+
+/** Verify Ed25519 auth signature for media uploads (`pasargad-cloud-auth-v1:${ts}`). */
+export function verifyCloudAuthSig(pub: string, ts: number, sig: string, now = Date.now()): boolean {
+  if (!CYRUS_PUBLIC_KEY_RE.test(pub || '') || !sig || !Number.isSafeInteger(ts)) return false;
+  if (Math.abs(now - ts) > 10 * 60_000) return false;
+  try {
+    return ed25519.verify(
+      base64UrlToBytes(sig),
+      utf8ToBytes(`pasargad-cloud-auth-v1:${ts}`),
+      base64UrlToBytes(pub)
+    );
+  } catch {
+    return false;
+  }
+}
 
 function resolveSafeDbPath(baseDir: string, requested?: string): string {
   const safeBase = path.resolve(baseDir);
@@ -282,6 +460,31 @@ export class PersistentRelayDb {
         sig TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_ack_sender ON delivery_acks(sender_id, acked_at);
+
+      CREATE TABLE IF NOT EXISTS cyrus_events (
+        id TEXT PRIMARY KEY,
+        issuer TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        post_id TEXT,
+        target_key TEXT,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        wire TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_cyrus_created ON cyrus_events(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_cyrus_type_exp ON cyrus_events(event_type, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_cyrus_issuer ON cyrus_events(issuer, event_type);
+
+      CREATE TABLE IF NOT EXISTS cyrus_media (
+        asset_id TEXT PRIMARY KEY,
+        owner_pub TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        total_size INTEGER NOT NULL,
+        total_chunks INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_cyrus_media_exp ON cyrus_media(expires_at);
     `);
 
     // Safe migration for pre-existing databases created before owner_token_hash / recipient_pubkey existed
@@ -490,16 +693,32 @@ export class PersistentRelayDb {
     }>;
   }
 
-  prune(now = Date.now()): { expiredBundles: number; expiredEnvelopes: number; expiredSeen: number; expiredAcks: number } {
+  prune(now = Date.now()): {
+    expiredBundles: number;
+    expiredEnvelopes: number;
+    expiredSeen: number;
+    expiredAcks: number;
+    expiredCyrusEvents: number;
+    expiredCyrusMediaIds: string[];
+  } {
     const b = this.db.prepare('DELETE FROM dtn_bundles WHERE expires_at <= ?').run(now);
     const e = this.db.prepare('DELETE FROM blind_envelopes WHERE expires_at <= ?').run(now);
     const s = this.db.prepare('DELETE FROM seen_packets WHERE expires_at <= ?').run(now);
     const a = this.db.prepare('DELETE FROM delivery_acks WHERE acked_at <= ?').run(now - 30 * 24 * 60 * 60 * 1000);
+    const ce = this.db.prepare('DELETE FROM cyrus_events WHERE expires_at <= ?').run(now);
+    const expiredMedia = this.db
+      .prepare('SELECT asset_id AS id FROM cyrus_media WHERE expires_at <= ?')
+      .all(now) as Array<{ id: string }>;
+    if (expiredMedia.length) {
+      this.db.prepare('DELETE FROM cyrus_media WHERE expires_at <= ?').run(now);
+    }
     return {
       expiredBundles: Number(b.changes || 0),
       expiredEnvelopes: Number(e.changes || 0),
       expiredSeen: Number(s.changes || 0),
       expiredAcks: Number(a.changes || 0),
+      expiredCyrusEvents: Number(ce.changes || 0),
+      expiredCyrusMediaIds: expiredMedia.map((r) => r.id),
     };
   }
 
@@ -806,6 +1025,169 @@ export class PersistentRelayDb {
       type: 'ack',
       ...row,
     };
+  }
+
+  // -------------------------------------------------------------------------
+  // Public Iranstagram (Cyrus) Social Feed & Media Metadata (Ed25519-verified)
+  // -------------------------------------------------------------------------
+  putCyrusEvent(
+    wire: string,
+    now = Date.now()
+  ): { ok: true; id: string; duplicate: boolean; eventType: string } | { ok: false; reason: string } {
+    const check = verifyCyrusWire(wire, now);
+    if (!check.ok) {
+      this.incrementMetric('bundles_rejected');
+      return check;
+    }
+
+    const exists = this.db.prepare('SELECT id FROM cyrus_events WHERE id = ?').get(check.id) as { id: string } | undefined;
+    if (exists) {
+      return { ok: true, id: check.id, duplicate: true, eventType: check.eventType };
+    }
+
+    // Keep single latest row per mutable edge (profile, like, follow) to keep DB lean & fast
+    if (check.eventType === 'profile') {
+      this.db.prepare("DELETE FROM cyrus_events WHERE issuer = ? AND event_type = 'profile' AND created_at <= ?").run(
+        check.issuer,
+        check.createdAt
+      );
+    } else if (check.eventType === 'like' && check.targetKey) {
+      this.db
+        .prepare("DELETE FROM cyrus_events WHERE issuer = ? AND event_type = 'like' AND target_key = ? AND created_at <= ?")
+        .run(check.issuer, check.targetKey, check.createdAt);
+    } else if (check.eventType === 'follow' && check.targetKey) {
+      this.db
+        .prepare("DELETE FROM cyrus_events WHERE issuer = ? AND event_type = 'follow' AND target_key = ? AND created_at <= ?")
+        .run(check.issuer, check.targetKey, check.createdAt);
+    } else if (check.eventType === 'remove' && check.postId) {
+      // Remove author's own post from the public index immediately
+      this.db
+        .prepare("DELETE FROM cyrus_events WHERE issuer = ? AND event_type = 'post' AND post_id = ?")
+        .run(check.issuer, check.postId);
+    } else if (check.eventType === 'remove-comment' && check.postId && check.targetKey) {
+      this.db
+        .prepare("DELETE FROM cyrus_events WHERE issuer = ? AND event_type = 'comment' AND post_id = ? AND target_key = ?")
+        .run(check.issuer, check.postId, check.targetKey);
+    }
+
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO cyrus_events (id, issuer, event_type, post_id, target_key, created_at, expires_at, wire)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(check.id, check.issuer, check.eventType, check.postId, check.targetKey, check.createdAt, check.expiresAt, wire);
+
+    // Enforce total event cap (evict oldest non-profile, non-post rows first)
+    const countRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM cyrus_events').get() as { cnt: number };
+    if (Number(countRow.cnt || 0) > CYRUS_SERVER_MAX_EVENTS) {
+      const overflow = Number(countRow.cnt) - CYRUS_SERVER_MAX_EVENTS;
+      this.db
+        .prepare(
+          `DELETE FROM cyrus_events WHERE id IN (
+             SELECT id FROM cyrus_events
+             ORDER BY CASE event_type WHEN 'profile' THEN 2 WHEN 'post' THEN 1 ELSE 0 END ASC, created_at ASC
+             LIMIT ?
+           )`
+        )
+        .run(overflow);
+    }
+
+    return { ok: true, id: check.id, duplicate: false, eventType: check.eventType };
+  }
+
+  listCyrusEvents(options?: { since?: number; limit?: number; now?: number }): Array<{ id: string; wire: string; createdAt: number; eventType: string }> {
+    const now = options?.now ?? Date.now();
+    const limit = Math.max(1, Math.min(400, Number(options?.limit || 250)));
+    const since = Number.isFinite(options?.since) && (options?.since || 0) > 0 ? Number(options?.since) : 0;
+
+    if (since > 0) {
+      return this.db
+        .prepare(
+          `SELECT id, wire, created_at AS createdAt, event_type AS eventType
+           FROM cyrus_events
+           WHERE expires_at > ? AND created_at > ?
+           ORDER BY created_at DESC
+           LIMIT ?`
+        )
+        .all(now, since, limit) as Array<{ id: string; wire: string; createdAt: number; eventType: string }>;
+    }
+
+    // Return profiles, active posts (reels & 24h stories), follows, likes, comments, and removes together
+    return this.db
+      .prepare(
+        `SELECT id, wire, created_at AS createdAt, event_type AS eventType
+         FROM cyrus_events
+         WHERE expires_at > ?
+         ORDER BY
+           CASE event_type
+             WHEN 'profile' THEN 0
+             WHEN 'post' THEN 1
+             WHEN 'follow' THEN 2
+             ELSE 3
+           END ASC,
+           created_at DESC
+         LIMIT ?`
+      )
+      .all(now, limit) as Array<{ id: string; wire: string; createdAt: number; eventType: string }>;
+  }
+
+  initCyrusMedia(params: {
+    assetId: string;
+    ownerPub: string;
+    mime: string;
+    totalSize: number;
+    totalChunks: number;
+    ttlMs?: number;
+    now?: number;
+  }): { ok: true } | { ok: false; reason: string } {
+    const now = params.now ?? Date.now();
+    if (!CYRUS_ASSET_ID_RE.test(params.assetId)) return { ok: false, reason: 'INVALID_ASSET_ID' };
+    if (!CYRUS_PUBLIC_KEY_RE.test(params.ownerPub)) return { ok: false, reason: 'INVALID_OWNER' };
+    if (!Number.isSafeInteger(params.totalSize) || params.totalSize <= 0 || params.totalSize > CYRUS_SERVER_MAX_MEDIA_BYTES) {
+      return { ok: false, reason: 'SIZE_OUT_OF_RANGE' };
+    }
+    if (!Number.isSafeInteger(params.totalChunks) || params.totalChunks <= 0 || params.totalChunks > 512) {
+      return { ok: false, reason: 'INVALID_CHUNKS' };
+    }
+    const mime = String(params.mime || 'application/octet-stream').slice(0, 64);
+    if (!/^(?:video|image)\/[a-z0-9.+-]+$/i.test(mime)) return { ok: false, reason: 'INVALID_MIME' };
+    const ttl = Math.max(CYRUS_STORY_TTL, Math.min(CYRUS_REEL_TTL + CYRUS_STORY_TTL, Number(params.ttlMs || CYRUS_REEL_TTL)));
+
+    const existing = this.db
+      .prepare('SELECT owner_pub AS ownerPub FROM cyrus_media WHERE asset_id = ?')
+      .get(params.assetId) as { ownerPub: string } | undefined;
+    if (existing && existing.ownerPub !== params.ownerPub) {
+      return { ok: false, reason: 'OWNER_MISMATCH' };
+    }
+
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO cyrus_media (asset_id, owner_pub, mime, total_size, total_chunks, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(params.assetId, params.ownerPub, mime, params.totalSize, params.totalChunks, now, now + ttl);
+    return { ok: true };
+  }
+
+  getCyrusMediaMeta(assetId: string, now = Date.now()): {
+    id: string;
+    ownerPub: string;
+    mime: string;
+    size: number;
+    total: number;
+    expiresAt: number;
+  } | null {
+    if (!CYRUS_ASSET_ID_RE.test(assetId)) return null;
+    const row = this.db
+      .prepare(
+        `SELECT asset_id AS id, owner_pub AS ownerPub, mime, total_size AS size, total_chunks AS total, expires_at AS expiresAt
+         FROM cyrus_media
+         WHERE asset_id = ? AND expires_at > ?`
+      )
+      .get(assetId, now) as
+      | { id: string; ownerPub: string; mime: string; size: number; total: number; expiresAt: number }
+      | undefined;
+    return row || null;
   }
 
   close() {

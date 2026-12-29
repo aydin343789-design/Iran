@@ -31,7 +31,7 @@ const ROUTE_LABELS: Record<string, string> = {
   'google-mail': 'Google Mail Front',
   'direct-tme': 'اتصال مستقیم t.me',
   'configured-ingest': 'سرویس MTProto / Ingest',
-  'telegram-public-fallback': 'آینهٔ چندمسیره LML-VPN',
+  'telegram-public-fallback': 'آینهٔ چندمسیره',
 };
 
 export function ConnectPanel({ identity, settings, notify, onSnapshot, onChannelAdded, onAdded }: ConnectPanelProps) {
@@ -48,7 +48,10 @@ export function ConnectPanel({ identity, settings, notify, onSnapshot, onChannel
   const [error, setError] = useState('');
 
   const refresh = useCallback(async () => {
-    if (!cloud) return;
+    if (!cloud) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError('');
     try {
@@ -64,7 +67,19 @@ export function ConnectPanel({ identity, settings, notify, onSnapshot, onChannel
     }
   }, [cloud, onSnapshot]);
 
-  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    let active = true;
+    const safetyTimer = window.setTimeout(() => {
+      if (active) setLoading(false);
+    }, 8_000);
+    void refresh().finally(() => {
+      window.clearTimeout(safetyTimer);
+    });
+    return () => {
+      active = false;
+      window.clearTimeout(safetyTimer);
+    };
+  }, [refresh]);
 
   const probeRoutes = async () => {
     if (!cloud || probing) return;
@@ -146,7 +161,7 @@ export function ConnectPanel({ identity, settings, notify, onSnapshot, onChannel
         <span>
           {bestRoute
             ? `سریع‌ترین مسیر آزمایش‌شده: ${ROUTE_LABELS[bestRoute.id] || bestRoute.id} — تأخیر ${toFaDigits(bestRoute.latencyMs)} میلی‌ثانیه`
-            : `${toFaDigits(GOOGLE_MIRROR_ROUTES.length)} مسیر آینهٔ Google استخراج‌شده از LML-VPN آمادهٔ جایگزینی خودکار در رله هستند.`}
+            : `${toFaDigits(GOOGLE_MIRROR_ROUTES.length)} مسیر آینهٔ Google آمادهٔ جایگزینی خودکار در رله هستند.`}
         </span>
       </section>
 
@@ -173,19 +188,19 @@ export function ConnectPanel({ identity, settings, notify, onSnapshot, onChannel
           <span>
             اصلاح متن‌ها (حذف <code dir="ltr">\n\n</code> و کاراکترهای خراب) و نمایش عکس پروفایل‌ها هم‌اکنون در اپ فعال است،
             اما برای استخراج کامل ویدئوها با تصویر بندانگشتی، مدت زمان، پخش بدون فیلترشکن (<code dir="ltr">/api/v1/connect/media</code>)
-            و آزمون مسیرهای LML-VPN، نسخهٔ جدید <code dir="ltr">cloudflare/worker/index.js</code> (نسخهٔ <code dir="ltr">1.3.0</code>) را با
+            و آزمون مسیرهای چندگانه، نسخهٔ جدید <code dir="ltr">cloudflare/worker/index.js</code> (نسخهٔ <code dir="ltr">1.3.0</code>) را با
             دستور <code dir="ltr">cd cloudflare &amp;&amp; npx wrangler deploy</code> منتشر کنید.
           </span>
         </section>
       )}
       {error && <p className="connect-error" role="alert">{error}</p>}
-      {loading && <p className="connect-error" role="status"><LoaderCircle className="spin inline ml-1" size={15} /> در حال به‌روزرسانی اطلاعات…</p>}
+      {loading && <p className="connect-error" role="status"><LoaderCircle className="spin inline ml-1" size={15} /> در حال دریافت اطلاعات کانال‌ها…</p>}
 
       {routes.length > 0 && (
         <section className="connect-channel" aria-label="نتیجه آزمون مسیرهای بدون فیلتر">
           <div className="connect-channel-head">
             <div>
-              <h2>وضعیت زندهٔ مسیرهای بدون فیلتر (LML-VPN)</h2>
+              <h2>وضعیت زندهٔ مسیرهای بدون فیلتر</h2>
               <small>مرتب‌شده بر اساس کمترین تأخیر — خودکار بهترین مسیر انتخاب می‌شود.</small>
             </div>
           </div>
@@ -203,10 +218,10 @@ export function ConnectPanel({ identity, settings, notify, onSnapshot, onChannel
         </section>
       )}
 
-      <section className="connect-channel" aria-label="بانک ۶۰۰ کانال عمومی LML-VPN">
+      <section className="connect-channel" aria-label="بانک ۶۰۰ کانال عمومی">
         <div className="connect-channel-head">
           <div>
-            <h2><Globe2 size={16} className="inline ml-1" /> بانک {toFaDigits(LML_TELEGRAM_CHANNELS.length)} کانال عمومی (استخراج‌شده از LML-VPN)</h2>
+            <h2><Globe2 size={16} className="inline ml-1" /> بانک {toFaDigits(LML_TELEGRAM_CHANNELS.length)} کانال عمومی</h2>
             <small>با زدن روی هر کانال، مستقیم به صفحهٔ «گفتگوها» اضافه می‌شود.</small>
           </div>
           <div className="connect-search-box">

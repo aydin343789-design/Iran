@@ -20,7 +20,7 @@ export interface ConnectChannel {
   fallbackAvatarUrl?: string;
   /** Public subscriber count reported by the source page. */
   subscribers?: number;
-  /** Active LML-VPN / relay route used for the last successful sync (e.g. google-fronted). */
+  /** Active relay route used for the last successful sync (e.g. google-fronted). */
   route?: string;
 }
 
@@ -111,7 +111,7 @@ async function requestAt<T>(baseUrl: string, path: string, init?: RequestInit): 
     ...init,
     credentials: 'omit',
     headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-    signal: init?.signal || AbortSignal.timeout(12_000),
+    signal: init?.signal || AbortSignal.timeout(4_500),
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new HttpStatusError(String(data?.message || data?.error || `HTTP ${response.status}`), response.status);
@@ -153,7 +153,7 @@ export async function detectConnectWorkerVersion(url: string): Promise<string> {
     return '1.3.0';
   }
   try {
-    const res = await fetch(`${key}/api/v1/health`, { credentials: 'omit', signal: AbortSignal.timeout(4000) });
+    const res = await fetch(`${key}/api/v1/health`, { credentials: 'omit', signal: AbortSignal.timeout(2_500) });
     const body = (await res.json().catch(() => ({}))) as { version?: string };
     const version = String(body.version || '');
     if (version) workerVersionCache.set(key, { version, at: Date.now() });
@@ -168,21 +168,32 @@ export const workerSupportsAvatarProxy = (version: string) => /^1\.[2-9]\.|^[2-9
 export const workerSupportsMediaProxy = (version: string) => /^1\.[3-9]\.|^[2-9]\./.test(version);
 
 export function resolveChannelAvatars(url: string, channel: Pick<ConnectChannel, 'username' | 'avatarUrl'>, version: string) {
+  const origin = localConnectOrigin();
+  const baseForRelay = origin || base(url);
   const direct = directTelegramAvatarUrl(channel.username);
-  const relay = avatarRelayUrl(url, channel.username);
+  const relay = avatarRelayUrl(baseForRelay, channel.username);
   // APK media is already served by the on-device non-VPN proxy.
-  if (channel.avatarUrl?.includes('/_pg_media')) return { avatarUrl: channel.avatarUrl, fallbackAvatarUrl: direct };
+  if (channel.avatarUrl?.includes('/_pg_media')) return { avatarUrl: channel.avatarUrl, fallbackAvatarUrl: relay || direct };
+  // Prefer same-origin /api/v1/connect/avatar/:username proxy whenever available so CORS and Telegram blocks never break avatars.
+  if (origin && !nativeBridge()) {
+    const proxiedCdn = channel.avatarUrl && /^https:\/\/(?:cdn\d*\.telesco\.pe|t\.me\/i\/userpic)\//i.test(channel.avatarUrl)
+      ? mediaProxyUrl(origin, channel.avatarUrl)
+      : undefined;
+    return {
+      avatarUrl: relay,
+      fallbackAvatarUrl: proxiedCdn || direct,
+    };
+  }
   // If worker itself already returned a concrete https:// avatar (e.g. cdn*.telesco.pe), prefer it.
   if (channel.avatarUrl && /^https:\/\//i.test(channel.avatarUrl) && !channel.avatarUrl.includes('/connect/avatar/')) {
     return {
-      avatarUrl: workerSupportsMediaProxy(version) ? mediaProxyUrl(url, channel.avatarUrl) : channel.avatarUrl,
-      fallbackAvatarUrl: direct,
+      avatarUrl: workerSupportsMediaProxy(version) ? mediaProxyUrl(baseForRelay, channel.avatarUrl) : channel.avatarUrl,
+      fallbackAvatarUrl: relay,
     };
   }
   if (workerSupportsAvatarProxy(version)) {
     return { avatarUrl: relay, fallbackAvatarUrl: direct };
   }
-  // Live worker is still legacy 1.1.0-connect where /connect/avatar/ returns 404 -> use t.me directly first!
   return { avatarUrl: direct, fallbackAvatarUrl: relay };
 }
 
@@ -250,24 +261,35 @@ function withProxiedMedia(relayUrl: string, post: ConnectPost): ConnectPost {
   };
 }
 
+const snapshotInFlight = new Map<string, Promise<ConnectSnapshot>>();
+
 export async function connectListSnapshot(url: string): Promise<ConnectSnapshot> {
   if (nativeBridge()) return nativeConnectSnapshot(base(url));
   const resolvedBase = activeConnectBase(url);
-  const [version, statusResponse, channelResponse] = await Promise.all([
-    detectConnectWorkerVersion(resolvedBase),
-    connectStatus(resolvedBase),
-    connectListChannels(resolvedBase),
-  ]);
-  const useMediaProxy = workerSupportsMediaProxy(version);
-  const entries = await Promise.all(channelResponse.channels.map(async (channel) => {
-    const postResponse = await connectListPosts(resolvedBase, channel.id);
-    let exactPosts = postResponse.posts;
-    if (!workerSupportsMediaProxy(version)) {
-      const mirror = await connectFetchMirror(resolvedBase, channel.username).catch(() => null);
-      if (mirror?.posts?.length) exactPosts = mirror.posts;
-    }
-    return [channel, { ...postResponse, posts: exactPosts }] as const;
-  }));
+  const existing = snapshotInFlight.get(resolvedBase);
+  if (existing) return existing;
+
+  const task = (async (): Promise<ConnectSnapshot> => {
+    const [version, statusResponse, channelResponse] = await Promise.all([
+      detectConnectWorkerVersion(resolvedBase),
+      connectStatus(resolvedBase),
+      connectListChannels(resolvedBase),
+    ]);
+    const useMediaProxy = workerSupportsMediaProxy(version);
+    const settled = await Promise.allSettled(channelResponse.channels.map(async (channel) => {
+      const postResponse = await connectListPosts(resolvedBase, channel.id);
+      let exactPosts = postResponse.posts;
+      if (!useMediaProxy) {
+        const mirror = await connectFetchMirror(resolvedBase, channel.username).catch(() => null);
+        if (mirror?.posts?.length) exactPosts = mirror.posts;
+      }
+      return [channel, { ...postResponse, posts: exactPosts }] as const;
+    }));
+    const entries = settled.map((res, idx) =>
+      res.status === 'fulfilled'
+        ? res.value
+        : ([channelResponse.channels[idx], { ok: true as const, posts: [] as ConnectPost[] }] as const)
+    );
   const channels = entries.map(([channel, response]) => {
     const avatars = resolveChannelAvatars(resolvedBase, {
       username: channel.username,
@@ -290,22 +312,30 @@ export async function connectListSnapshot(url: string): Promise<ConnectSnapshot>
     channels,
     workerVersion: version || undefined,
     workerOutdated: Boolean(version && !workerSupportsMediaProxy(version)),
-    posts: Object.fromEntries(entries.map(([channel, response]) => [
-      channel.id,
-      useMediaProxy ? response.posts.map((p) => withProxiedMedia(resolvedBase, p)) : response.posts,
-    ])),
-  };
+      posts: Object.fromEntries(entries.map(([channel, response]) => [
+        channel.id,
+        useMediaProxy ? response.posts.map((p) => withProxiedMedia(resolvedBase, p)) : response.posts,
+      ])),
+    };
+  })();
+
+  snapshotInFlight.set(resolvedBase, task);
+  try {
+    return await task;
+  } finally {
+    snapshotInFlight.delete(resolvedBase);
+  }
 }
 
-/** Turn the avatar URL (or its fallback) into a data URL so it persists offline and across restarts. */
-export async function avatarToDataUrl(avatarUrl: string, fallbackUrl?: string): Promise<string | null> {
-  for (const target of [avatarUrl, fallbackUrl]) {
-    if (!target) continue;
+/** Turn the avatar URL (or its fallbacks) into a compressed data URL so it persists offline and across restarts. */
+export async function avatarToDataUrl(avatarUrl: string, fallbackUrl?: string, extraFallbackUrl?: string): Promise<string | null> {
+  const candidates = [avatarUrl, fallbackUrl, extraFallbackUrl].filter((u, i, arr): u is string => Boolean(u) && arr.indexOf(u) === i);
+  for (const target of candidates) {
     try {
-      const response = await fetch(target, { credentials: 'omit', referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(6000) });
+      const response = await fetch(target, { credentials: 'omit', referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(9000) });
       if (!response.ok) continue;
       const blob = await response.blob();
-      if (!blob.type.startsWith('image/') || blob.size > 160_000) continue;
+      if (!blob.type.startsWith('image/') || blob.size < 200 || blob.size > 1_200_000) continue;
       const dataUrl = await new Promise<string | null>((resolve) => {
         const reader = new FileReader();
         reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);

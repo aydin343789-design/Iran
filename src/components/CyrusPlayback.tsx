@@ -14,6 +14,16 @@ import type { LanMesh } from '../core/lanMesh';
 import type { LargeMediaReference } from '../core/types';
 import { Avatar } from './Avatar';
 
+export const FALLBACK_REEL_COVER =
+  "data:image/svg+xml;charset=utf-8," +
+  encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 640"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0f172a"/><stop offset="50%" stop-color="#1e293b"/><stop offset="100%" stop-color="#0f2942"/></linearGradient></defs><rect width="360" height="640" fill="url(#g)"/><circle cx="180" cy="320" r="44" fill="rgba(255,255,255,0.12)"/><polygon points="168,298 168,342 204,320" fill="rgba(255,255,255,0.85)"/></svg>`
+  );
+
+function resolveCover(cover?: string): string {
+  return cover && cover.trim() ? cover : FALLBACK_REEL_COVER;
+}
+
 export type NetRef = { current: CyrusNet | null };
 
 export interface CyrusViewPost {
@@ -288,6 +298,20 @@ function CyrusStage({ post, reaction, actions, social, mesh, assetVersion, own, 
     else void player.play().catch(() => setPlaying(false));
   }, [effectivePaused, playing, src]);
 
+  // Free hardware video decoder memory immediately when switching away or closing
+  useEffect(() => {
+    const player = video.current;
+    return () => {
+      if (player) {
+        try {
+          player.pause();
+          player.removeAttribute('src');
+          player.load();
+        } catch { /* noop */ }
+      }
+    };
+  }, [src]);
+
   useEffect(() => {
     if (!isStory || isVideo || !src || !playing || effectivePaused) return;
     const start = performance.now() - elapsed.current;
@@ -343,26 +367,50 @@ function CyrusStage({ post, reaction, actions, social, mesh, assetVersion, own, 
   const canModerate = !post.sample && !own;
   const openDirectShare = () => (actions.onDirectShare ? actions.onDirectShare(post) : actions.onShare(post));
 
+  const safeCover = resolveCover(post.cover);
+  const [videoReady, setVideoReady] = useState(false);
+  useEffect(() => { setVideoReady(false); setFailed(false); }, [src]);
+
   return (
     <div className={`cyrus-stage ig-stage ${isStory ? 'is-story' : 'is-reel'}`}>
       {isVideo && src && !failed ? (
-        <video
-          ref={video}
-          playsInline
-          muted={muted}
-          src={src}
-          poster={post.cover}
-          loop={!isStory}
-          preload="auto"
-          onError={() => setFailed(true)}
-          onEnded={() => nextStory.current?.()}
-          onTimeUpdate={(e) => {
-            const { currentTime, duration } = e.currentTarget;
-            if (isStory && duration > 0 && Number.isFinite(duration)) setProgressRatio(currentTime / duration);
+        <>
+          {!videoReady && (
+            <img
+              src={safeCover}
+              alt=""
+              decoding="async"
+              className="absolute inset-0 w-full h-full object-cover pointer-events-none"
+            />
+          )}
+          <video
+            ref={video}
+            playsInline
+            muted={muted}
+            src={src}
+            poster={safeCover}
+            loop={!isStory}
+            preload="metadata"
+            onLoadedData={() => setVideoReady(true)}
+            onPlaying={() => setVideoReady(true)}
+            onError={() => setFailed(true)}
+            onEnded={() => nextStory.current?.()}
+            onTimeUpdate={(e) => {
+              const { currentTime, duration } = e.currentTarget;
+              if (isStory && duration > 0 && Number.isFinite(duration)) setProgressRatio(currentTime / duration);
+            }}
+          />
+        </>
+      ) : (
+        <img
+          src={src && !isVideo && !failed ? src : safeCover}
+          alt=""
+          decoding="async"
+          onError={(e) => {
+            if (!isVideo && src) setFailed(true);
+            else if (e.currentTarget.src !== FALLBACK_REEL_COVER) e.currentTarget.src = FALLBACK_REEL_COVER;
           }}
         />
-      ) : (
-        <img src={src && !isVideo && !failed ? src : post.cover} alt="" onError={() => { if (!isVideo && src) setFailed(true); }} />
       )}
 
       {heartBurst > 0 && (
@@ -721,7 +769,15 @@ export function InstagramFeedCard({
       <div className="ig-post-media" onClick={handleMediaClick} role="button" tabIndex={0} aria-label={`پخش ${post.caption || post.profile.name}`}
         onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpenViewer(); } }}
       >
-        <img src={post.cover} alt={post.caption || post.profile.name} loading="lazy" />
+        <img
+          src={resolveCover(post.cover)}
+          alt={post.caption || post.profile.name}
+          loading="lazy"
+          decoding="async"
+          onError={(e) => {
+            if (e.currentTarget.src !== FALLBACK_REEL_COVER) e.currentTarget.src = FALLBACK_REEL_COVER;
+          }}
+        />
         <span className="ig-post-reel-mark" aria-hidden="true">
           <Play size={14} fill="currentColor" />
           <span className="tabular-nums">{formatDurationFa(post.duration)}</span>
@@ -862,7 +918,7 @@ export function CyrusReels({ posts, reactions, actions, social, mesh, assetVersi
         return <article key={key} data-reel={key} className="cyrus-snap-reel" ref={(node) => { if (node) nodes.current.set(key, node); else nodes.current.delete(key); }}>
           {key === currentKey ? <CyrusStage post={post} reaction={reactions(post)} actions={actions} social={social} mesh={mesh}
             assetVersion={assetVersion} own={post.author === myKey} muted={muted} paused={paused} onMute={() => setMuted(!muted)} />
-            : <button type="button" className="cyrus-reel-poster" aria-label={`پخش ${post.caption || post.profile.name}`} onClick={() => { setCurrent(key); nodes.current.get(key)?.scrollIntoView({ block: 'start' }); }}><img src={post.cover} alt="" /><Play size={26} fill="currentColor" /></button>}
+            : <button type="button" className="cyrus-reel-poster" aria-label={`پخش ${post.caption || post.profile.name}`} onClick={() => { setCurrent(key); nodes.current.get(key)?.scrollIntoView({ block: 'start' }); }}><img src={resolveCover(post.cover)} alt="" loading="lazy" decoding="async" onError={(e) => { if (e.currentTarget.src !== FALLBACK_REEL_COVER) e.currentTarget.src = FALLBACK_REEL_COVER; }} /><Play size={26} fill="currentColor" /></button>}
         </article>;
       })}
     </div>

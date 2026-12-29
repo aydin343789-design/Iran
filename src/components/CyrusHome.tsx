@@ -86,6 +86,7 @@ export function CyrusHome({
   onLibrary,
   onRecord,
   onMesh,
+  onRefreshFeed,
   notify,
   chats = [],
   contacts = [],
@@ -114,6 +115,7 @@ export function CyrusHome({
   onLibrary: (patch: Partial<CyrusSettings>) => void;
   onRecord: (item: MeshItem) => Promise<void>;
   onMesh: () => void;
+  onRefreshFeed?: () => void;
   notify: (message: string) => void;
   chats?: Chat[];
   contacts?: Contact[];
@@ -309,6 +311,7 @@ export function CyrusHome({
     const post = posts.find((p) => p.id === target);
     if (!post) {
       setMissing((prev) => (prev ? prev : true));
+      onRefreshFeed?.();
       return;
     }
     opened.current = target;
@@ -632,6 +635,9 @@ export function CyrusHome({
           {missing && (
             <div className="cyrus-missing">
               این انتشار هنوز روی این دستگاه دریافت نشده است.
+              {onRefreshFeed && (
+                <button type="button" className="pas-text-button" onClick={onRefreshFeed}>تازه‌سازی</button>
+              )}
               <button type="button" className="pas-text-button" onClick={onMesh}>اتصال به شبکهٔ محلی</button>
             </div>
           )}
@@ -792,15 +798,27 @@ export function CyrusHome({
 
               {searchQuery.trim() && searchResults.people.length > 0 && (
                 <div className="ig-explore-people">
-                  {searchResults.people.map((person) => (
-                    <button key={person.key} type="button" className="ig-explore-person" onClick={() => showAuthor(person.key)}>
-                      <Avatar name={person.profile.name} color={pickAvatarColor(person.key)} src={person.profile.avatar} size="md" />
-                      <div>
-                        <strong>{person.profile.name}</strong>
-                        <small dir="ltr">@{person.profile.username}</small>
+                  {searchResults.people.map((person) => {
+                    const isF = isFollowingAuthor(person.key);
+                    return (
+                      <div key={person.key} className="ig-suggest-row">
+                        <button type="button" className="ig-explore-person" onClick={() => showAuthor(person.key)}>
+                          <Avatar name={person.profile.name} color={pickAvatarColor(person.key)} src={person.profile.avatar} size="md" />
+                          <div>
+                            <strong>{person.profile.name}</strong>
+                            <small dir="ltr">@{person.profile.username}</small>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          className={`ig-follow-link ${isF ? 'is-following' : ''}`}
+                          onClick={() => { void toggleFollow(person.key); }}
+                        >
+                          {isF ? 'دنبال می‌کنید' : 'دنبال کردن'}
+                        </button>
                       </div>
-                    </button>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 

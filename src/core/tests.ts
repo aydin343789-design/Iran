@@ -61,6 +61,8 @@ import {
   parseStoryboardJson,
   totalTimelineDuration,
 } from './mediaStudio';
+import { extractTelegramAvatarFromHtml } from './telegramParse';
+import { NativeMeshBridge } from './nativeMeshBridge';
 import {
   signChannelSubscription,
   signUsernameClaim,
@@ -1635,5 +1637,230 @@ export function runAllSecurityTests(): SecurityTestResult[] {
     });
   }
 
+  // Test 29: Telegram channel avatar HTML extraction & placeholder rejection
+  {
+    const t0 = performance.now();
+    const pageHtml = `<div class="tgme_page_photo_image"><img src="https://cdn4.telesco.pe/file/avatar-real.jpg"></div>`;
+    const reversedMetaHtml = `<meta content="https://cdn1.telesco.pe/file/og-rev.jpg" property="og:image" />`;
+    const placeholderHtml = `<meta property="og:image" content="https://telegram.org/img/t_logo_2x.png" />`;
+    const bgHeaderHtml = `<div class="tgme_channel_info_header"><i style="background-image:url('https://cdn5.telesco.pe/file/bg-hdr.jpg')"></i></div>`;
+
+    const a1 = extractTelegramAvatarFromHtml(pageHtml);
+    const a2 = extractTelegramAvatarFromHtml(reversedMetaHtml);
+    const a3 = extractTelegramAvatarFromHtml(placeholderHtml);
+    const a4 = extractTelegramAvatarFromHtml(bgHeaderHtml);
+    const passed =
+      a1 === 'https://cdn4.telesco.pe/file/avatar-real.jpg' &&
+      a2 === 'https://cdn1.telesco.pe/file/og-rev.jpg' &&
+      a3 === undefined &&
+      a4 === 'https://cdn5.telesco.pe/file/bg-hdr.jpg';
+
+    results.push({
+      id: 'telegram-avatar-html-extraction',
+      stage: 'مرحله ۲۷ · آواتار کانال‌های تلگرام',
+      title: 'استخراج آواتار واقعی تلگرام و رد تصویر پیش‌فرض',
+      description: 'تأیید استخراج عکس از ساختارهای tgme_page_photo_image، meta معکوس og:image، پس‌زمینه هدر و رد لوگوی پیش‌فرض تلگرام.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `photo_image: ${a1 || 'empty'}`,
+        `og:image معکوس: ${a2 || 'empty'}`,
+        `رد t_logo پیش‌فرض: ${a3 === undefined ? 'موفق' : a3}`,
+        `background-image هدر: ${a4 || 'empty'}`,
+      ],
+    });
+  }
+
+  // Test 30: DTN radio TX does NOT mark delivered; only verified signed ACK does
+  {
+    const t0 = performance.now();
+    const sender = generateIdentity('PhoneA');
+    const receiver = generateIdentity('PhoneC');
+    const nodeA = deriveNodeIdHex(sender.ed25519Public);
+    const nodeC = deriveNodeIdHex(receiver.ed25519Public);
+    const dtn = new PersistentDtnManager();
+    const now = Date.now();
+    const frame = createRoutedFrame({
+      sourceNodeId: nodeA,
+      targetNodeId: nodeC,
+      senderEd25519Public: sender.ed25519Public,
+      senderEd25519Private: sender.ed25519Private,
+      opaquePayload: utf8ToBytes('GEREH1:encrypted-only'),
+      originMedium: 'ble-gatt',
+      now,
+    });
+    dtn.enqueueOutbox({
+      envelopeId: frame.packetId,
+      mailboxTag: 'opaque_mb_1',
+      wire: 'GEREH1:encrypted-only',
+      priority: 2,
+      policy: 'keep-until-ack',
+      now,
+    });
+    // Simulate radio TX success (delivered MUST stay false)
+    dtn.markOutboxAttempt(frame.packetId, 'bluetooth', false, 'awaiting_e2ee_ack', now);
+    const afterRadioTx = dtn.listOutbox().find((r) => r.envelopeId === frame.packetId);
+
+    const forgedAck = {
+      ...createDeliveryReceipt({
+        frame,
+        recipientNodeId: nodeC,
+        recipientEd25519Public: receiver.ed25519Public,
+        recipientEd25519Private: receiver.ed25519Private,
+        hopsTaken: 2,
+        medium: 'ble-gatt',
+        now,
+      }),
+      hopsTaken: 99,
+    };
+    const forgedVerify = verifyDeliveryReceipt(forgedAck, nodeA, nodeC, { now });
+    const afterForged = dtn.listOutbox().find((r) => r.envelopeId === frame.packetId);
+
+    const validAck = createDeliveryReceipt({
+      frame,
+      recipientNodeId: nodeC,
+      recipientEd25519Public: receiver.ed25519Public,
+      recipientEd25519Private: receiver.ed25519Private,
+      hopsTaken: 2,
+      medium: 'wifi-direct',
+      now,
+    });
+    const validVerify = verifyDeliveryReceipt(validAck, nodeA, nodeC, { now });
+    if (validVerify.ok) {
+      dtn.markOutboxAttempt(validAck.packetId, 'wifi-lan', true, undefined, now);
+    }
+    const afterValid = dtn.listOutbox().find((r) => r.envelopeId === frame.packetId);
+
+    const passed =
+      afterRadioTx?.status === 'retrying' &&
+      afterRadioTx?.lastError === 'awaiting_e2ee_ack' &&
+      !forgedVerify.ok &&
+      afterForged?.status === 'retrying' &&
+      validVerify.ok &&
+      afterValid?.status === 'delivered';
+
+    results.push({
+      id: 'dtn-signed-ack-delivery-contract',
+      stage: 'مرحله ۲۸ · قرارداد تحویل BLE و Wi-Fi Direct',
+      title: 'ممنوعیت تحویل با موفقیت رادیو و اجبار به ACK امضاشده انتهابه‌انتها',
+      description: 'تأیید اینکه ارسال موفق BLE/Wi-Fi Direct پیام را delivered نمی‌کند، ACK جعلی رد می‌شود و فقط ACK امضاشده Ed25519 وضعیت صف DTN را به delivered تغییر می‌دهد.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `بعد از ارسال رادیویی: ${afterRadioTx?.status || 'missing'} (${afterRadioTx?.lastError || '-'})`,
+        `بعد از ACK جعلی: ok=${forgedVerify.ok} status=${afterForged?.status || 'missing'}`,
+        `بعد از ACK امضاشده معتبر: ok=${validVerify.ok} status=${afterValid?.status || 'missing'}`,
+      ],
+    });
+  }
+
   return results;
+}
+
+/** Async end-to-end integration test for NativeMeshBridge (BLE/Wi-Fi Direct <-> DTN <-> Signed ACK). */
+export async function runNativeMeshBridgeIntegrationTest(): Promise<SecurityTestResult> {
+  const t0 = performance.now();
+  const sender = generateIdentity('PhoneA');
+  const receiver = generateIdentity('PhoneC');
+  const nodeA = deriveNodeIdHex(sender.ed25519Public);
+  const nodeC = deriveNodeIdHex(receiver.ed25519Public);
+  const dtn = new PersistentDtnManager();
+  const ackedIds: string[] = [];
+  const bridge = new NativeMeshBridge({
+    dtnManager: dtn,
+    onIncomingWire: () => {},
+    onVerifiedDeliveryAck: (packetId) => ackedIds.push(packetId),
+    radioAdapter: {
+      sendBleEncrypted: async () => ({ ok: true, sentLive: true }),
+      sendWifiDirectFile: async () => ({ ok: true, sentLive: true }),
+    },
+  });
+  bridge.handlePeerEvent({ medium: 'ble-gatt', peerToken: 'opaque_peer_1', connected: true });
+
+  const now = Date.now();
+  const frame = createRoutedFrame({
+    sourceNodeId: nodeA,
+    targetNodeId: nodeC,
+    senderEd25519Public: sender.ed25519Public,
+    senderEd25519Private: sender.ed25519Private,
+    opaquePayload: utf8ToBytes('GEREH1:encrypted-only'),
+    originMedium: 'ble-gatt',
+    now,
+  });
+  const sendRes = await bridge.enqueueAndSend({
+    envelopeId: frame.packetId,
+    mailboxTag: 'opaque_mb_1',
+    wirePacket: 'GEREH1:encrypted-only',
+    priority: 2,
+  });
+  const afterRadioTx = dtn.listOutbox().find((r) => r.envelopeId === frame.packetId);
+
+  const toB64 = (s: string) => {
+    const bytes = utf8ToBytes(s);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  };
+  const forgedAck = {
+    ...createDeliveryReceipt({
+      frame,
+      recipientNodeId: nodeC,
+      recipientEd25519Public: receiver.ed25519Public,
+      recipientEd25519Private: receiver.ed25519Private,
+      hopsTaken: 2,
+      medium: 'ble-gatt',
+      now,
+    }),
+    hopsTaken: 99,
+  };
+  const forgedRes = await bridge.handlePacketEvent({
+    medium: 'ble-gatt',
+    dataB64: toB64(JSON.stringify(forgedAck)),
+  }, now);
+  const ackCountAfterForged = ackedIds.length;
+  const afterForged = dtn.listOutbox().find((r) => r.envelopeId === frame.packetId);
+
+  const validAck = createDeliveryReceipt({
+    frame,
+    recipientNodeId: nodeC,
+    recipientEd25519Public: receiver.ed25519Public,
+    recipientEd25519Private: receiver.ed25519Private,
+    hopsTaken: 2,
+    medium: 'wifi-direct',
+    now,
+  });
+  const validRes = await bridge.handlePacketEvent({
+    medium: 'wifi-direct',
+    dataB64: toB64(JSON.stringify(validAck)),
+  }, now);
+  const ackCountAfterValid = ackedIds.length;
+  const afterValid = dtn.listOutbox().find((r) => r.envelopeId === frame.packetId);
+
+  const passed =
+    sendRes.sentRadio === true &&
+    sendRes.delivered === false &&
+    afterRadioTx?.status === 'retrying' &&
+    afterRadioTx?.lastError === 'awaiting_e2ee_ack' &&
+    forgedRes.accepted === false &&
+    afterForged?.status === 'retrying' &&
+    ackCountAfterForged === 0 &&
+    validRes.accepted === true &&
+    validRes.kind === 'ack' &&
+    afterValid?.status === 'delivered' &&
+    ackCountAfterValid === 1 &&
+    ackedIds[0] === frame.packetId;
+
+  return {
+    id: 'native-bridge-signed-ack-delivery',
+    stage: 'مرحله ۲۸ · یکپارچه‌سازی BLE و Wi-Fi Direct بومی',
+    title: 'تست یکپارچه NativeMeshBridge با صف DTN و ACK امضاشده',
+    description: 'تأیید اینکه ارسال موفق BLE/Wi-Fi Direct پیام را delivered نمی‌کند، ACK جعلی رد می‌شود و فقط ACK امضاشده Ed25519 وضعیت را delivered می‌کند.',
+    passed,
+    durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+    details: [
+      `بعد از ارسال رادیویی: ${afterRadioTx?.status || 'missing'} (${afterRadioTx?.lastError || '-'})`,
+      `بعد از ACK جعلی: accepted=${forgedRes.accepted} status=${afterForged?.status || 'missing'}`,
+      `بعد از ACK امضاشده معتبر: accepted=${validRes.accepted} status=${afterValid?.status || 'missing'}`,
+    ],
+  };
 }

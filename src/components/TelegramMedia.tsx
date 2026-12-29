@@ -78,6 +78,7 @@ export const TelegramPhoto: React.FC<{
         src={src}
         alt={media.name}
         loading="lazy"
+        decoding="async"
         referrerPolicy="no-referrer"
         onError={() => setIdx((n) => n + 1)}
         onClick={() => onPreview({ ...media, externalUrl: src }, caption)}
@@ -111,6 +112,8 @@ export const TelegramVideo: React.FC<{
           <img
             src={media.posterUrl}
             alt={media.name}
+            loading="lazy"
+            decoding="async"
             referrerPolicy="no-referrer"
             className="absolute inset-0 w-full h-full object-cover opacity-55"
           />

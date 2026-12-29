@@ -18,12 +18,12 @@ function formatShortTime(ts: number) {
 function buildSharePayload(post: CyrusViewPost, note: string) {
   const url = new URL(window.location.href);
   url.search = '';
-  url.hash = post.sample ? 'cyrus' : `cyrus/${post.id}`;
+  url.hash = `cyrus/${post.id}`;
   const kindLabel = post.format === 'story' ? 'استوری' : 'ریلز';
   const lines = [
     note.trim(),
     `${kindLabel} از ${post.profile.name}${post.caption ? `: «${post.caption}»` : ''}`,
-    post.sample ? '' : url.href,
+    url.href,
   ].filter(Boolean);
   return lines.join('\n');
 }

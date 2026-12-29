@@ -17,6 +17,7 @@ import {
 import { BOT_BASE, METHOD_RE, TOKEN_RE } from './src/server/botRelay.ts';
 import {
   PersistentRelayDb,
+  verifyCloudAuthSig,
   type PersistedRelayBundle,
 } from './src/server/relayDb.ts';
 import {
@@ -150,9 +151,23 @@ function allowClientFrame(client: MeshClient): boolean {
   return client.windowCount <= WS_RATE_MAX_FRAMES;
 }
 
+const CYRUS_MEDIA_ROOT = path.resolve(process.cwd(), 'data', 'cyrus-media');
+fs.mkdirSync(CYRUS_MEDIA_ROOT, { recursive: true });
+
+function safeCyrusAssetDir(assetId: string): string | null {
+  if (!/^[a-f0-9]{64}$/.test(assetId)) return null;
+  const candidate = path.resolve(CYRUS_MEDIA_ROOT, assetId);
+  if (!candidate.startsWith(CYRUS_MEDIA_ROOT + path.sep)) return null;
+  return candidate;
+}
+
 function pruneRelayCaches() {
   try {
-    relayDb.prune();
+    const pruned = relayDb.prune();
+    for (const assetId of pruned.expiredCyrusMediaIds || []) {
+      const dir = safeCyrusAssetDir(assetId);
+      if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    }
   } catch {
     // ignore transient sqlite lock errors
   }
@@ -498,6 +513,139 @@ async function startServer() {
     return res.json(result);
   });
 
+  // -------------------------------------------------------------------------
+  // Public Iranstagram (Cyrus) Feed & Encrypted Media Cache
+  // Strictly scoped to public Iranstagram profiles, reels, 24h stories,
+  // follows, likes, and comments. Never stores or exposes private DMs/chats.
+  // -------------------------------------------------------------------------
+  app.get('/api/v1/cyrus/feed', (req, res) => {
+    const since = Number(req.query.since || 0);
+    const limit = Math.max(1, Math.min(400, Number(req.query.limit || 250)));
+    const events = relayDb.listCyrusEvents({ since, limit });
+    res.json({
+      ok: true,
+      serverTime: Date.now(),
+      events: events.map((ev) => ({ id: ev.id, wire: ev.wire, createdAt: ev.createdAt, eventType: ev.eventType })),
+    });
+  });
+
+  app.post('/api/v1/cyrus/events', (req, res) => {
+    const wire = String((req.body as { wire?: unknown })?.wire || '');
+    const result = relayDb.putCyrusEvent(wire);
+    if (!result.ok) {
+      return res.status(400).json({ ok: false, error: result.reason });
+    }
+    if (!result.duplicate) {
+      for (const peer of meshClients) {
+        safeSend(peer.socket, {
+          op: 'cyrus_event',
+          id: result.id,
+          wire,
+          eventType: result.eventType,
+        });
+      }
+    }
+    return res.json({ ok: true, id: result.id, duplicate: result.duplicate, eventType: result.eventType });
+  });
+
+  app.post('/api/v1/cyrus/media/init', (req, res) => {
+    const body = (req.body || {}) as {
+      pub?: string;
+      ts?: number;
+      sig?: string;
+      id?: string;
+      mime?: string;
+      size?: number;
+      total?: number;
+      ttlMs?: number;
+    };
+    const pub = String(body.pub || '');
+    const ts = Number(body.ts || 0);
+    const sig = String(body.sig || '');
+    if (!verifyCloudAuthSig(pub, ts, sig)) {
+      return res.status(401).json({ ok: false, error: 'INVALID_AUTH' });
+    }
+    const assetId = String(body.id || '');
+    const dir = safeCyrusAssetDir(assetId);
+    if (!dir) return res.status(400).json({ ok: false, error: 'INVALID_ASSET_ID' });
+
+    const init = relayDb.initCyrusMedia({
+      assetId,
+      ownerPub: pub,
+      mime: String(body.mime || 'application/octet-stream'),
+      totalSize: Number(body.size || 0),
+      totalChunks: Number(body.total || 0),
+      ttlMs: Number(body.ttlMs || 0) || undefined,
+    });
+    if (!init.ok) {
+      return res.status(400).json({ ok: false, error: init.reason });
+    }
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+    } catch {
+      return res.status(500).json({ ok: false, error: 'STORAGE_ERROR' });
+    }
+    return res.json({ ok: true, id: assetId });
+  });
+
+  app.put(
+    '/api/v1/cyrus/media/:assetId/:index',
+    express.raw({ type: ['application/octet-stream', '*/*'], limit: '256kb' }),
+    (req, res) => {
+      const assetId = String(req.params.assetId || '');
+      const index = Number(req.params.index);
+      const dir = safeCyrusAssetDir(assetId);
+      if (!dir || !Number.isSafeInteger(index) || index < 0 || index >= 512) {
+        return res.status(400).json({ ok: false, error: 'INVALID_CHUNK' });
+      }
+      const pub = String(req.query.pub || '');
+      const ts = Number(req.query.ts || 0);
+      const sig = String(req.query.sig || '');
+      if (!verifyCloudAuthSig(pub, ts, sig)) {
+        return res.status(401).json({ ok: false, error: 'INVALID_AUTH' });
+      }
+      const meta = relayDb.getCyrusMediaMeta(assetId);
+      if (!meta) return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
+      if (meta.ownerPub !== pub) return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+      if (index >= meta.total) return res.status(400).json({ ok: false, error: 'INDEX_OUT_OF_RANGE' });
+
+      const bodyBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (!bodyBuf.length || bodyBuf.length > 256 * 1024) {
+        return res.status(400).json({ ok: false, error: 'BAD_CHUNK_SIZE' });
+      }
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, `c_${index}`), bodyBuf);
+        return res.json({ ok: true, index, bytes: bodyBuf.length });
+      } catch {
+        return res.status(500).json({ ok: false, error: 'WRITE_FAILED' });
+      }
+    }
+  );
+
+  app.get('/api/v1/cyrus/media/:assetId/meta', (req, res) => {
+    const assetId = String(req.params.assetId || '');
+    const meta = relayDb.getCyrusMediaMeta(assetId);
+    if (!meta) return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
+    return res.json({ ok: true, id: meta.id, mime: meta.mime, size: meta.size, total: meta.total });
+  });
+
+  app.get('/api/v1/cyrus/media/:assetId/:index', (req, res) => {
+    const assetId = String(req.params.assetId || '');
+    const index = Number(req.params.index);
+    const dir = safeCyrusAssetDir(assetId);
+    if (!dir || !Number.isSafeInteger(index) || index < 0 || index >= 512) {
+      return res.status(400).json({ ok: false, error: 'INVALID_CHUNK' });
+    }
+    const meta = relayDb.getCyrusMediaMeta(assetId);
+    if (!meta || index >= meta.total) return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
+    const chunkPath = path.join(dir, `c_${index}`);
+    if (!fs.existsSync(chunkPath)) return res.status(404).json({ ok: false, error: 'CHUNK_MISSING' });
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.sendFile(chunkPath);
+  });
+
   // Connect status
   app.get('/api/v1/connect/status', (_req, res) => {
     res.json({
@@ -676,38 +824,97 @@ async function startServer() {
     }
   });
 
-  // Public Telegram avatar proxy
-  app.get('/api/v1/connect/avatar/:username', async (req, res) => {
-    const username = String(req.params.username || '').trim();
-    if (!/^[A-Za-z0-9_]{4,64}$/.test(username)) return res.status(400).end();
-    const candidates = [
-      `https://t.me/i/userpic/320/${encodeURIComponent(username)}.jpg`,
-      `https://t.me/i/userpic/320/${encodeURIComponent(username)}`,
-    ];
-    for (const target of candidates) {
-      try {
-        const upstream = await fetch(target, {
-          headers: { 'User-Agent': 'Mozilla/5.0' },
-          redirect: 'follow',
-          cache: 'no-store',
-          signal: AbortSignal.timeout(9000),
-        });
-        const type = upstream.headers.get('content-type') || '';
-        if (!upstream.ok || !type.startsWith('image/')) continue;
-        res.setHeader('Content-Type', type);
-        res.setHeader('Cache-Control', 'public, max-age=86400');
-        const buf = Buffer.from(await upstream.arrayBuffer());
-        return res.status(200).send(buf);
-      } catch {
-        // try next
-      }
-    }
-    return res.status(404).end();
-  });
-
-  // Public Telegram CDN media proxy
+  // Public Telegram CDN media proxy allowlist
   const isAllowedMedia = (target: string) =>
     /^https:\/\/(?:cdn\d*\.telesco\.pe|t\.me\/i\/userpic)\//i.test(target);
+
+  // In-memory Telegram avatar cache (avoids hammering upstream on every chat render)
+  const avatarCache = new Map<string, { buf: Buffer; type: string; expiresAt: number }>();
+  const AVATAR_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+  const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
+  const AVATAR_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+  async function tryFetchAvatarImage(target: string): Promise<{ buf: Buffer; type: string } | null> {
+    if (!isAllowedMedia(target)) return null;
+    try {
+      const upstream = await fetch(target, {
+        headers: { 'User-Agent': AVATAR_UA, Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8' },
+        redirect: 'follow',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(9000),
+      });
+      if (!upstream.ok) return null;
+      const type = (upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (!type.startsWith('image/')) return null;
+      const finalUrl = upstream.url || '';
+      if (finalUrl && /telegram\.org\/img\/t_logo/i.test(finalUrl)) return null;
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      // Ignore empty or tiny 1x1 transparent GIF/PNG placeholders
+      if (buf.length < 256 || buf.length > MAX_AVATAR_BYTES) return null;
+      return { buf, type };
+    } catch {
+      return null;
+    }
+  }
+
+  // Public Telegram avatar proxy (cached URL -> scraped channel page -> direct t.me userpic)
+  app.get('/api/v1/connect/avatar/:username', async (req, res) => {
+    const username = String(req.params.username || '').trim().toLowerCase();
+    if (!/^[a-z0-9_]{4,64}$/.test(username)) return res.status(400).end();
+
+    const cachedImg = avatarCache.get(username);
+    if (cachedImg && cachedImg.expiresAt > Date.now()) {
+      res.setHeader('Content-Type', cachedImg.type);
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.status(200).send(cachedImg.buf);
+    }
+
+    const candidates: string[] = [];
+    const storedChannel = connectChannels.get(connectChannelIdFor(username));
+    if (storedChannel?.avatarUrl && isAllowedMedia(storedChannel.avatarUrl)) {
+      candidates.push(storedChannel.avatarUrl);
+    }
+    candidates.push(
+      `https://t.me/i/userpic/320/${encodeURIComponent(username)}.jpg`,
+      `https://t.me/i/userpic/320/${encodeURIComponent(username)}`,
+      `https://t.me/i/userpic/160/${encodeURIComponent(username)}.jpg`,
+    );
+
+    for (const target of candidates) {
+      const hit = await tryFetchAvatarImage(target);
+      if (hit) {
+        if (avatarCache.size > 300) avatarCache.clear();
+        avatarCache.set(username, { ...hit, expiresAt: Date.now() + AVATAR_CACHE_TTL_MS });
+        res.setHeader('Content-Type', hit.type);
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        return res.status(200).send(hit.buf);
+      }
+    }
+
+    // Fallback: scrape real avatar URL from t.me/s/<username> (handles cdn*.telesco.pe avatars)
+    try {
+      const mirrored = await fetchTelegramPublicChannel(username);
+      if (mirrored.avatarUrl && isAllowedMedia(mirrored.avatarUrl)) {
+        const hit = await tryFetchAvatarImage(mirrored.avatarUrl);
+        if (hit) {
+          if (storedChannel) {
+            connectChannels.set(storedChannel.id, { ...storedChannel, avatarUrl: mirrored.avatarUrl });
+          }
+          avatarCache.set(username, { ...hit, expiresAt: Date.now() + AVATAR_CACHE_TTL_MS });
+          res.setHeader('Content-Type', hit.type);
+          res.setHeader('Access-Control-Allow-Origin', '*');
+          res.setHeader('Cache-Control', 'public, max-age=86400');
+          return res.status(200).send(hit.buf);
+        }
+      }
+    } catch {
+      // fall through to 404
+    }
+
+    return res.status(404).end();
+  });
 
   app.get('/api/v1/connect/media', async (req, res) => {
     const target = String(req.query.url || '');
