@@ -4,6 +4,7 @@ import http from 'http';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'node:crypto';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI } from '@google/genai';
@@ -28,6 +29,7 @@ import {
   fetchInstagramProfile,
   fetchInstagramRssFeed,
   fetchInstagramStories,
+  fetchSafePublicMedia,
   isAllowedInstagramMediaUrl,
   sendInstagramDirectMessage,
 } from './src/server/instagramBridge.ts';
@@ -627,7 +629,15 @@ async function startServer() {
     const assetId = String(req.params.assetId || '');
     const meta = relayDb.getCyrusMediaMeta(assetId);
     if (!meta) return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
-    return res.json({ ok: true, id: meta.id, mime: meta.mime, size: meta.size, total: meta.total });
+    const dir = safeCyrusAssetDir(assetId);
+    let uploaded = 0;
+    if (dir && fs.existsSync(dir)) {
+      for (let i = 0; i < meta.total; i += 1) {
+        if (fs.existsSync(path.join(dir, `c_${i}`))) uploaded += 1;
+      }
+    }
+    const ready = uploaded >= meta.total;
+    return res.json({ ok: true, id: meta.id, mime: meta.mime, size: meta.size, total: meta.total, uploaded, ready });
   });
 
   app.get('/api/v1/cyrus/media/:assetId/:index', (req, res) => {
@@ -639,10 +649,11 @@ async function startServer() {
     }
     const meta = relayDb.getCyrusMediaMeta(assetId);
     if (!meta || index >= meta.total) return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
-    const chunkPath = path.join(dir, `c_${index}`);
+    const chunkPath = path.resolve(dir, `c_${index}`);
     if (!fs.existsSync(chunkPath)) return res.status(404).json({ ok: false, error: 'CHUNK_MISSING' });
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('Accept-Ranges', 'bytes');
     return res.sendFile(chunkPath);
   });
 
@@ -920,21 +931,29 @@ async function startServer() {
     const target = String(req.query.url || '');
     if (!isAllowedMedia(target)) return res.status(403).json({ error: 'media_origin_not_allowed' });
     const headers: Record<string, string> = {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
     };
     if (req.headers.range) headers.Range = String(req.headers.range);
     try {
       const upstream = await fetch(target, { headers, redirect: 'follow', cache: 'no-store', signal: AbortSignal.timeout(25_000) });
       if (!upstream.ok && upstream.status !== 206) return res.status(upstream.status).end();
-      for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag']) {
+      for (const h of ['content-type', 'content-length', 'content-range', 'etag']) {
         const val = upstream.headers.get(h);
         if (val) res.setHeader(h, val);
       }
+      res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Cache-Control', 'public, max-age=86400');
-      const buf = Buffer.from(await upstream.arrayBuffer());
-      res.status(upstream.status).send(buf);
+      res.status(upstream.status);
+      if (upstream.body) {
+        const stream = Readable.fromWeb(upstream.body as unknown as Parameters<typeof Readable.fromWeb>[0]);
+        stream.on('error', () => { if (!res.writableEnded) res.end(); });
+        stream.pipe(res);
+      } else {
+        res.end();
+      }
     } catch {
-      res.status(502).end();
+      if (!res.headersSent) res.status(502).end();
+      else res.end();
     }
   });
 
@@ -1070,18 +1089,23 @@ async function startServer() {
       if (declaredLen > MAX_IG_MEDIA_BYTES) {
         return res.status(413).json({ ok: false, error: 'media_too_large' });
       }
-      for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag']) {
+      for (const h of ['content-type', 'content-length', 'content-range', 'etag']) {
         const val = upstream.headers.get(h);
         if (val) res.setHeader(h, val);
       }
+      res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Cache-Control', 'private, max-age=600');
-      const buf = Buffer.from(await upstream.arrayBuffer());
-      if (buf.length > MAX_IG_MEDIA_BYTES) {
-        return res.status(413).end();
+      res.status(upstream.status);
+      if (upstream.body) {
+        const stream = Readable.fromWeb(upstream.body as unknown as Parameters<typeof Readable.fromWeb>[0]);
+        stream.on('error', () => { if (!res.writableEnded) res.end(); });
+        stream.pipe(res);
+      } else {
+        res.end();
       }
-      res.status(upstream.status).send(buf);
     } catch {
-      res.status(502).end();
+      if (!res.headersSent) res.status(502).end();
+      else res.end();
     }
   });
 
@@ -1094,6 +1118,38 @@ async function startServer() {
     if (!result.ok) return res.status(result.status).json(result);
     res.setHeader('Cache-Control', 'private, max-age=120');
     res.json({ ok: true, feedTitle: result.feedTitle, items: result.items });
+  });
+
+  // SSRF-safe proxy for RSS / Atom / JSON Feed images & videos so they play without a VPN
+  app.get('/api/v1/instagram/rss-media', async (req, res) => {
+    const target = String(req.query.url || '').trim();
+    if (!target || target.length > 2048) {
+      return res.status(400).json({ ok: false, error: 'missing_url' });
+    }
+    const result = await fetchSafePublicMedia(target, req.headers.range ? String(req.headers.range) : undefined);
+    if ('errorStatus' in result) {
+      return res.status(result.errorStatus).json({ ok: false, error: result.errorCode });
+    }
+    const { upstream, contentType } = result;
+    const declaredLen = Number(upstream.headers.get('content-length') || 0);
+    if (declaredLen > MAX_IG_MEDIA_BYTES) {
+      return res.status(413).json({ ok: false, error: 'media_too_large' });
+    }
+    res.setHeader('Content-Type', contentType);
+    for (const h of ['content-length', 'content-range', 'etag']) {
+      const val = upstream.headers.get(h);
+      if (val) res.setHeader(h, val);
+    }
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'private, max-age=600');
+    res.status(upstream.status);
+    if (upstream.body) {
+      const stream = Readable.fromWeb(upstream.body as unknown as Parameters<typeof Readable.fromWeb>[0]);
+      stream.on('error', () => { if (!res.writableEnded) res.end(); });
+      stream.pipe(res);
+    } else {
+      res.end();
+    }
   });
 
   // Shared server-side Gemini clients (never exposed to the browser)

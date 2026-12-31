@@ -60,7 +60,7 @@ export const RELAY_MAILBOX_MAX_PER_TOPIC = 80;
 export const RELAY_ENVELOPE_TTL_MS = 48 * 60 * 60 * 1000;
 export const RELAY_MAX_WIRE_BYTES = 64 * 1024;
 export const CYRUS_SERVER_MAX_EVENTS = 5000;
-export const CYRUS_SERVER_MAX_MEDIA_BYTES = 25 * 1024 * 1024; // 25 MiB per reel/story
+export const CYRUS_SERVER_MAX_MEDIA_BYTES = 45 * 1024 * 1024; // 45 MiB per reel/story (<= 480 chunks of 96 KiB)
 const CYRUS_PUBLIC_KEY_RE = /^[A-Za-z0-9_-]{43}$/;
 const CYRUS_POST_ID_RE = /^[a-f0-9]{24}$/;
 const CYRUS_ASSET_ID_RE = /^[a-f0-9]{64}$/;

@@ -115,7 +115,8 @@ export function resolveBridgeMediaUrl(rawUrl?: string, source: 'meta' | 'rss' | 
   if (source === 'telegram') return `/api/v1/connect/media?url=${encodeURIComponent(rawUrl)}`;
   try {
     const u = new URL(rawUrl);
-    return u.protocol === 'https:' ? u.toString() : '';
+    if (u.protocol !== 'https:') return '';
+    return `/api/v1/instagram/rss-media?url=${encodeURIComponent(u.toString())}`;
   } catch {
     return '';
   }

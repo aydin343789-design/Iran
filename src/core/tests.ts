@@ -21,7 +21,12 @@ import {
   verifyChannelPost,
 } from './crypto';
 import { base64UrlToBytes, bytesToBase64Url, bytesToHex, bytesToUtf8, utf8ToBytes } from './encoding';
-import { BTP_MAX_FRAME_BYTES, BtpStreamSession } from './btpFraming';
+import {
+  BTP_MAX_FRAME_BYTES,
+  BTP_MAX_FUTURE_EPOCHS,
+  BtpStreamSession,
+} from './btpFraming';
+import { BrambleSyncEngine } from './brambleSync';
 import {
   createSignedDtnBundle,
   diffBundleInventory,
@@ -34,9 +39,12 @@ import {
   createEphemeralNodeId,
   createRoutedFrame,
   decodeMeshHeader,
+  decryptChannelPayload,
+  deriveChannelKey,
   deriveEphemeralRoutingTag,
   deriveNodeIdHex,
   encodeMeshHeader,
+  encryptChannelPayload,
   evaluateRoutedHop,
   MESH_HEADER_BYTES,
   MeshFloodRouter,
@@ -1750,6 +1758,173 @@ export function runAllSecurityTests(): SecurityTestResult[] {
         `بعد از ارسال رادیویی: ${afterRadioTx?.status || 'missing'} (${afterRadioTx?.lastError || '-'})`,
         `بعد از ACK جعلی: ok=${forgedVerify.ok} status=${afterForged?.status || 'missing'}`,
         `بعد از ACK امضاشده معتبر: ok=${validVerify.ok} status=${afterValid?.status || 'missing'}`,
+      ],
+    });
+  }
+
+  // Test 29: Briar BTP Bounded Epoch Window, Keepalive & RX Key Advancement
+  {
+    const t0 = performance.now();
+    const shared = utf8ToBytes('briar-btp-shared-secret-32-bytes');
+    const alice = new BtpStreamSession({ sharedSecret: shared, isInitiator: true, initialEpoch: 1 });
+    const bob = new BtpStreamSession({ sharedSecret: shared, isInitiator: false, initialEpoch: 1 });
+
+    // Valid keepalive frame decodes cleanly with isKeepalive=true
+    const kaWire = alice.encodeKeepalive(true);
+    const kaDecoded = bob.decodeFrame(kaWire);
+
+    // Advance Alice 2 epochs ahead (within window) -> Bob advances RX key cleanly
+    alice.rotateKey();
+    alice.rotateKey(); // epoch 3
+    const validAdvance = bob.decodeFrame(alice.encodeFrame(utf8ToBytes('epoch-3-msg')));
+
+    // Advance Alice far past future window (DoS simulation) -> Bob drops BEFORE HKDF
+    for (let i = 0; i < BTP_MAX_FUTURE_EPOCHS + 3; i += 1) {
+      alice.rotateKey();
+    }
+    const farFutureDropped = bob.decodeFrame(alice.encodeFrame(utf8ToBytes('dos-epoch'))) === null;
+
+    // Replay far past epoch (epoch 1 < rxMaxEpoch(3) - 2? test explicitly with epoch 0)
+    const staleAlice = new BtpStreamSession({ sharedSecret: shared, isInitiator: true, initialEpoch: 0 });
+    const staleDropped = bob.decodeFrame(staleAlice.encodeFrame(utf8ToBytes('stale-epoch'))) === null;
+
+    const bobStats = bob.getStats();
+    const passed =
+      Boolean(kaDecoded?.isKeepalive && kaDecoded.payload.length === 0) &&
+      Boolean(validAdvance?.epochAdvanced && bytesToUtf8(validAdvance.payload) === 'epoch-3-msg') &&
+      farFutureDropped &&
+      staleDropped &&
+      bobStats.droppedOutOfWindow >= 2 &&
+      bobStats.rxMaxEpoch === 3;
+
+    alice.destroy();
+    bob.destroy();
+    staleAlice.destroy();
+
+    results.push({
+      id: 'briar-btp-epoch-window-keepalive',
+      stage: 'مرحله ۲۹ · سخت‌سازی BTP (Briar)',
+      title: 'پنجره محدود چرخش کلید BTP، Keepalive رمزشده و دفع حمله DoS',
+      description: 'بررسی قاب Keepalive رمزشده، پیشروی امن کلید دریافت با صفرکردن کلید قبلی و رد بسته‌های خارج از پنجره epoch (قدیمی یا خیلی جلو).',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `Keepalive رمزشده: ${kaDecoded?.isKeepalive ? 'معتبر' : 'خطا'} · طول سیم: ${kaWire.length}B`,
+        `ارتقای امن کلید به epoch 3: ${validAdvance?.epochAdvanced ? 'موفق' : 'خطا'}`,
+        `رد بسته‌های خارج از پنجره: ${bobStats.droppedOutOfWindow} بسته مسدود شد`,
+      ],
+    });
+  }
+
+  // Test 30: Meshtastic Managed Flooding + PSK Channel AEAD (Survives Relay Hop)
+  {
+    const t0 = performance.now();
+    const routerA = new MeshFloodRouter('11111111');
+    const routerB = new MeshFloodRouter('22222222');
+    const routerC = new MeshFloodRouter('33333333');
+
+    const strongBackoff = routerB.computeManagedFloodBackoffMs({ linkQualityScore: 95, hopLimit: 4, isRouter: true, jitter: 0 });
+    const weakBackoff = routerC.computeManagedFloodBackoffMs({ linkQualityScore: 20, hopLimit: 4, isRouter: false, jitter: 0 });
+
+    const headerA = routerA.createHeader({ hopLimit: 3, channelHash: computeChannelHash('public-mesh') });
+    const chKey = deriveChannelKey('pasargad-shared-psk-2026');
+    const wrongKey = deriveChannelKey('wrong-passphrase');
+    const plaintext = utf8ToBytes('پیام کانالی رمزشده روی شبکه مش');
+    const ct = encryptChannelPayload({ header: headerA, plaintext, channelKey: chKey });
+
+    // Node C schedules deferred rebroadcast, then overhears relay from B and cancels it
+    routerC.scheduleRebroadcast(headerA, weakBackoff, 1000);
+    const hopB = routerB.processIncoming(headerA, 'ble-gatt', 'B', 1000);
+    const cancelledByB = hopB.updatedHeader ? routerC.cancelRebroadcastIfRelayed(hopB.updatedHeader) : false;
+
+    // Node C decrypts AFTER B mutated hopLimit/viaRelay/relayNode (AAD binds only immutable fields!)
+    const decryptedAfterHop = hopB.updatedHeader
+      ? decryptChannelPayload({ header: hopB.updatedHeader, ciphertext: ct, channelKey: chKey })
+      : null;
+    const wrongKeyRejected = hopB.updatedHeader
+      ? decryptChannelPayload({ header: hopB.updatedHeader, ciphertext: ct, channelKey: wrongKey }) === null
+      : false;
+    const tamperedRejected = hopB.updatedHeader
+      ? decryptChannelPayload({
+          header: { ...hopB.updatedHeader, channelHash: (hopB.updatedHeader.channelHash + 1) & 0xff },
+          ciphertext: ct,
+          channelKey: chKey,
+        }) === null
+      : false;
+
+    const passed =
+      strongBackoff < weakBackoff &&
+      cancelledByB &&
+      routerC.rebroadcastsCancelled === 1 &&
+      routerC.drainDueRebroadcasts(10_000).length === 0 &&
+      Boolean(decryptedAfterHop && bytesToUtf8(decryptedAfterHop) === bytesToUtf8(plaintext)) &&
+      wrongKeyRejected &&
+      tamperedRejected;
+
+    results.push({
+      id: 'meshtastic-managed-flood-psk',
+      stage: 'مرحله ۳۰ · Managed Flooding و PSK (Meshtastic)',
+      title: 'سیلاب هوشمند، لغو بازپخش تکراری و رمزنگاری کانال PSK',
+      description: 'تأیید تأخیر کمتر برای رله‌های قوی‌تر، لغو خودکار بازپخش با شنیدن رله همسایه و سالم‌ماندن رمزنگاری ChaCha20-Poly1305 پس از تغییر hopLimit/relayNode.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `تأخیر رله قوی vs ضعیف: ${strongBackoff}ms در برابر ${weakBackoff}ms`,
+        `لغو بازپخش اضافی با شنیدن B: ${cancelledByB ? 'لغو شد' : 'خطا'}`,
+        `رمزگشایی پس از جهش B: ${decryptedAfterHop ? 'موفق' : 'خطا'} · رد کلید/هش غلط: ${wrongKeyRejected && tamperedRejected ? 'بله' : 'خیر'}`,
+      ],
+    });
+  }
+
+  // Test 31: Briar Bramble Sync Protocol (BSP) Anti-Entropy Reconciliation
+  {
+    const t0 = performance.now();
+    const peerA = new BrambleSyncEngine();
+    const peerB = new BrambleSyncEngine();
+    const groupId = 'mesh-group-alpha';
+
+    const sharedRec = peerA.addLocalRecord(groupId, utf8ToBytes('GEREH1:shared-record'), 100);
+    peerB.addLocalRecord(groupId, utf8ToBytes('GEREH1:shared-record'), 100);
+    const missingRec = peerA.addLocalRecord(groupId, utf8ToBytes('GEREH1:missing-only-on-a'), 200);
+
+    // 1. A offers both -> B requests ONLY the 1 missing record
+    const offer1 = peerA.buildOffer('peer-b', groupId);
+    const req1 = peerB.handleOffer(offer1)!;
+    const recordsMsg = peerA.handleRequest(req1)!;
+
+    // 2. Inject a corrupted record -> B must reject corrupt and accept valid
+    const corrupt = { ...missingRec, payloadB64: bytesToBase64Url(utf8ToBytes('TAMPERED!')) };
+    const handleRes = peerB.handleRecords('peer-a', {
+      ...recordsMsg,
+      records: [...recordsMsg.records, corrupt],
+    })!;
+    peerA.handleAck('peer-b', handleRes.ack);
+
+    // 3. Subsequent offer from A skips ACKed records (zero duplicate transfer)
+    const offer2 = peerA.buildOffer('peer-b', groupId);
+    const bStats = peerB.getStats();
+    const passed =
+      offer1.ids.length === 2 &&
+      req1.ids.length === 1 &&
+      req1.ids[0] === missingRec.id &&
+      peerB.hasRecord(sharedRec.id) &&
+      peerB.hasRecord(missingRec.id) &&
+      bStats.acceptedFromPeers === 1 &&
+      bStats.rejectedCorrupt === 1 &&
+      offer2.ids.length === 1 &&
+      offer2.ids[0] === sharedRec.id;
+
+    results.push({
+      id: 'briar-bramble-sync-bsp',
+      stage: 'مرحله ۳۱ · همگام‌سازی Bramble Sync (Briar)',
+      title: 'همگام‌سازی ضدتکرار OFFER/REQUEST/RECORDS/ACK با بررسی SHA-256',
+      description: 'تبادل دقیق فقط رکوردهای گمشده بین دو گره آفلاین، رد رکورد دستکاری‌شده و توقف ارسال مجدد رکوردهای تأییدشده.',
+      passed,
+      durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+      details: [
+        `OFFER اولیه: ${offer1.ids.length} → REQUEST فقط گمشده: ${req1.ids.length}`,
+        `پذیرفته معتبر: ${bStats.acceptedFromPeers} · رد دستکاری‌شده: ${bStats.rejectedCorrupt}`,
+        `حذف رکورد ACKشده از OFFER بعدی: ${offer2.ids.length === 1 ? 'موفق' : 'خطا'}`,
       ],
     });
   }

@@ -338,7 +338,22 @@ export async function cyrusListFeed(since = 0, limit = 250): Promise<{ records: 
   }
 }
 
-/** Upload an encrypted reel OR story asset to our server so everyone can play it even when the author is offline. */
+/** Check whether ALL encrypted chunks of an Iranstagram asset are already stored on our server. */
+export async function cyrusCheckMediaReady(assetId: string): Promise<boolean> {
+  const origin = localCyrusOrigin();
+  if (!origin || !/^[a-f0-9]{64}$/.test(assetId)) return false;
+  const res = await call(origin, `/api/v1/cyrus/media/${assetId}/meta`, null, 4500, 'GET');
+  if (!res?.ok) return false;
+  try {
+    const meta = (await res.json()) as { ready?: boolean; uploaded?: number; total?: number };
+    if (typeof meta.ready === 'boolean') return meta.ready;
+    return Boolean(meta.total && (meta.uploaded || 0) >= meta.total);
+  } catch {
+    return false;
+  }
+}
+
+/** Upload an encrypted reel OR story asset to our server with per-chunk retries so everyone can play it even when the author is offline. */
 export async function cyrusUploadMedia(
   identity: LocalIdentity,
   ref: LargeMediaReference,
@@ -349,14 +364,15 @@ export async function cyrusUploadMedia(
   signal?: AbortSignal,
 ): Promise<boolean> {
   const origin = localCyrusOrigin();
-  if (!origin || item.bytes <= 0 || item.bytes > 25 * 1024 * 1024) return false;
+  const MAX_SERVER_MEDIA = 45 * 1024 * 1024;
+  if (!origin || item.bytes <= 0 || item.bytes > MAX_SERVER_MEDIA) return false;
   const total = Math.ceil(item.bytes / CYRUS_MEDIA_PIECE);
   if (total <= 0 || total > 512) return false;
   const init = await call(
     origin,
     '/api/v1/cyrus/media/init',
     { ...auth(identity), id: ref.id, size: item.bytes, total, mime, ttlMs },
-    8000,
+    10_000,
   );
   if (!init?.ok) return false;
   let done = 0;
@@ -364,17 +380,24 @@ export async function cyrusUploadMedia(
     if (signal?.aborted) return false;
     const start = index * CYRUS_MEDIA_PIECE;
     const bytes = await item.body.slice(start, Math.min(item.bytes, start + CYRUS_MEDIA_PIECE)).arrayBuffer();
-    const params = new URLSearchParams(auth(identity) as unknown as Record<string, string>);
-    const res = await fetch(`${origin}/api/v1/cyrus/media/${ref.id}/${index}?${params}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/octet-stream' },
-      body: bytes,
-      signal,
-      credentials: 'omit',
-    }).catch(() => null);
-    done += 1;
-    onProgress?.(done / total);
-    return Boolean(res?.ok);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (signal?.aborted) return false;
+      const params = new URLSearchParams(auth(identity) as unknown as Record<string, string>);
+      const res = await fetch(`${origin}/api/v1/cyrus/media/${ref.id}/${index}?${params}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: bytes,
+        signal,
+        credentials: 'omit',
+      }).catch(() => null);
+      if (res?.ok) {
+        done += 1;
+        onProgress?.(done / total);
+        return true;
+      }
+      await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+    }
+    return false;
   };
   for (let i = 0; i < total; i += 3) {
     const batch = await Promise.all(
@@ -385,7 +408,7 @@ export async function cyrusUploadMedia(
   return true;
 }
 
-/** Download an encrypted reel or story from our same-origin server first, then fallback to external cloud worker. */
+/** Download an encrypted reel or story from our same-origin server first (with chunk retries), then fallback to external cloud worker. */
 export async function cyrusFetchMedia(
   fallbackCloudUrl: string,
   ref: LargeMediaReference,
@@ -394,33 +417,44 @@ export async function cyrusFetchMedia(
 ): Promise<Blob | null> {
   const origin = localCyrusOrigin();
   if (origin) {
-    const metaRes = await call(origin, `/api/v1/cyrus/media/${ref.id}/meta`, null, 4500, 'GET');
+    const metaRes = await call(origin, `/api/v1/cyrus/media/${ref.id}/meta`, null, 6000, 'GET');
     if (metaRes?.ok) {
-      let meta: { size?: number; total?: number } | null = null;
-      try { meta = (await metaRes.json()) as { size?: number; total?: number }; } catch { meta = null; }
-      if (meta && meta.size === encryptedAssetSize(ref) && Number.isSafeInteger(meta.total) && (meta.total || 0) > 0) {
+      let meta: { size?: number; total?: number; ready?: boolean } | null = null;
+      try { meta = (await metaRes.json()) as { size?: number; total?: number; ready?: boolean }; } catch { meta = null; }
+      if (
+        meta &&
+        meta.ready !== false &&
+        meta.size === encryptedAssetSize(ref) &&
+        Number.isSafeInteger(meta.total) &&
+        (meta.total || 0) > 0
+      ) {
         const total = meta.total!;
         const parts: Array<ArrayBuffer | null> = new Array(total).fill(null);
         let done = 0;
         const fetchPart = async (index: number) => {
-          if (signal?.aborted) return false;
-          const res = await fetch(`${origin}/api/v1/cyrus/media/${ref.id}/${index}`, {
-            signal,
-            credentials: 'omit',
-          }).catch(() => null);
-          if (!res?.ok) return false;
-          const bytes = await res.arrayBuffer().catch(() => null);
-          if (!bytes) return false;
-          parts[index] = bytes;
-          done += 1;
-          onProgress(done / total);
-          return true;
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            if (signal?.aborted) return false;
+            const res = await fetch(`${origin}/api/v1/cyrus/media/${ref.id}/${index}`, {
+              signal,
+              credentials: 'omit',
+            }).catch(() => null);
+            if (res?.ok) {
+              const bytes = await res.arrayBuffer().catch(() => null);
+              if (bytes && bytes.byteLength > 0) {
+                parts[index] = bytes;
+                done += 1;
+                onProgress(done / total);
+                return true;
+              }
+            }
+            await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
+          }
+          return false;
         };
         let ok = true;
-        for (let i = 0; i < total; i += 3) {
-          const results = await Promise.all(
-            [fetchPart(i), fetchPart(i + 1), fetchPart(i + 2)].slice(0, Math.min(3, total - i)),
-          );
+        for (let i = 0; i < total; i += 4) {
+          const batchIndices = [i, i + 1, i + 2, i + 3].filter((n) => n < total);
+          const results = await Promise.all(batchIndices.map((idx) => fetchPart(idx)));
           if (results.includes(false)) { ok = false; break; }
         }
         if (ok && !parts.some((p) => !p)) {

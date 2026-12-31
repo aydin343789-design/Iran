@@ -520,3 +520,58 @@ export async function fetchInstagramRssFeed(
   }
   return { ok: false, status: 502, code: 'TOO_MANY_REDIRECTS', message: 'تعداد تغییر مسیرهای آدرس فید بیش از حد مجاز است.' };
 }
+
+/**
+ * SSRF-safe public media proxy fetcher for RSS / Atom / JSON Feed images & videos.
+ * Re-validates DNS/public IP on every redirect hop, forwards Range headers for
+ * video seeking, and permits only image/* or video/* responses.
+ */
+export async function fetchSafePublicMedia(
+  initialUrl: string,
+  rangeHeader?: string
+): Promise<{ upstream: Response; contentType: string } | { errorStatus: number; errorCode: string }> {
+  let current = initialUrl.trim();
+  for (let hop = 0; hop < 4; hop += 1) {
+    const validated = await resolveAndValidatePublicUrl(current);
+    if (!validated) {
+      return { errorStatus: 403, errorCode: 'media_origin_not_allowed' };
+    }
+    const headers: Record<string, string> = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+      Accept: 'video/*,image/*,*/*;q=0.5',
+    };
+    if (rangeHeader) headers.Range = rangeHeader;
+    let upstream: Response;
+    try {
+      upstream = await fetch(validated.toString(), {
+        method: 'GET',
+        headers,
+        redirect: 'manual',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(25_000),
+      });
+    } catch {
+      return { errorStatus: 502, errorCode: 'upstream_unreachable' };
+    }
+    if (upstream.status >= 300 && upstream.status < 400) {
+      const nextLoc = upstream.headers.get('location');
+      if (!nextLoc) return { errorStatus: 502, errorCode: 'bad_redirect' };
+      try {
+        current = new URL(nextLoc, validated).toString();
+      } catch {
+        return { errorStatus: 403, errorCode: 'media_origin_not_allowed' };
+      }
+      continue;
+    }
+    if (!upstream.ok && upstream.status !== 206) {
+      return { errorStatus: upstream.status, errorCode: 'upstream_http_error' };
+    }
+    const contentType = (upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    const isMediaMime = contentType.startsWith('image/') || contentType.startsWith('video/') || contentType === 'application/octet-stream';
+    if (!isMediaMime) {
+      return { errorStatus: 415, errorCode: 'unsupported_media_type' };
+    }
+    return { upstream, contentType: contentType || 'application/octet-stream' };
+  }
+  return { errorStatus: 502, errorCode: 'too_many_redirects' };
+}

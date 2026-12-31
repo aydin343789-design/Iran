@@ -7,6 +7,7 @@ import {
 } from 'lucide-react';
 import { CYRUS_COMMENT_LIMIT, cyrusPostKey, type CyrusComment, type CyrusProfile } from '../core/cyrus';
 import { CYRUS_REPORT_REASONS, type CyrusNet, type ModerationKind } from '../core/cyrusNet';
+import { cyrusFetchMedia, resolveCloud } from '../core/cloud';
 import { cyrusMediaError } from '../core/cyrusMedia';
 import { formatDurationFa, pickAvatarColor, toFaDigits } from '../core/encoding';
 import { openAsset } from '../core/largeMedia';
@@ -96,28 +97,56 @@ function useCyrusSource(post: CyrusViewPost, mesh: LanMesh | null, netRef: NetRe
     setEntry({ key, status: 'loading' });
     void (async () => {
       let blob: Blob | null = null;
+      // 1) Local IndexedDB encrypted cache (instant playback for author & repeat views)
       const item = mesh ? await mesh.storage.get(ref.id).catch(() => undefined) : undefined;
       if (!keep) return;
       if (item) {
         try { blob = await openAsset(item, ref, post.mime); } catch { blob = null; }
         if (blob) netRef.current?.registerAsset(ref, post.mime);
       }
+      // 2) Direct same-origin server + cloud worker fetch (works even if MQTT relays are down)
       if (!blob) {
         const net = netRef.current;
-        if (!net) { setEntry({ key, status: 'waiting' }); return; }
         setEntry({ key, status: 'fetching', progress: 0 });
-        try {
-          blob = await net.fetchMedia(ref, post.mime, (n) => {
-            if (keep) setEntry({ key, status: 'fetching', progress: n });
-          }, controller.signal);
-        } catch (error) {
-          if (!keep) return;
-          setEntry({ key, status: (error as Error)?.name === 'AbortError' ? 'loading' : 'waiting' });
-          return;
+        if (net) {
+          try {
+            blob = await net.fetchMedia(ref, post.mime, (n) => {
+              if (keep) setEntry({ key, status: 'fetching', progress: n });
+            }, controller.signal);
+          } catch (error) {
+            if (!keep) return;
+            if ((error as Error)?.name === 'AbortError') {
+              setEntry({ key, status: 'loading' });
+              return;
+            }
+          }
+        } else {
+          try {
+            const { url } = resolveCloud({ cloudUrl: '', vapidKey: '' });
+            const encrypted = await cyrusFetchMedia(url, ref, (n) => {
+              if (keep) setEntry({ key, status: 'fetching', progress: n });
+            }, controller.signal);
+            if (!keep) return;
+            if (encrypted) {
+              const cacheItem = {
+                id: ref.id,
+                kind: 'asset' as const,
+                bytes: encrypted.size,
+                expiresAt: Date.now() + 31 * 24 * 60 * 60 * 1000,
+                keep: true,
+                body: encrypted,
+              };
+              if (mesh) await mesh.storage.put(cacheItem).catch(() => {});
+              blob = await openAsset(cacheItem, ref, post.mime);
+            }
+          } catch {
+            if (!keep) return;
+          }
         }
       }
       if (!keep) return;
       if (blob) setEntry({ key, url: URL.createObjectURL(blob), status: 'ready' });
+      else setEntry({ key, status: 'waiting' });
     })();
     return () => { keep = false; controller.abort(); };
   }, [active, key, mesh, netRef, post.asset, post.mime, src, version]);
@@ -435,7 +464,16 @@ function CyrusStage({ post, reaction, actions, social, mesh, assetVersion, own, 
                   </span></>}
         </div>
       )}
-      {failed && <div className="cyrus-stage-status" role="status">پخش این رسانه در مرورگر فعلی ممکن نیست.</div>}
+      {failed && (
+        <div className="cyrus-stage-status" role="status">
+          <span>پخش این رسانه در مرورگر فعلی ممکن نیست.</span>
+          <span className="cyrus-stage-status-actions">
+            <button type="button" onClick={() => { setFailed(false); setRetry((n) => n + 1); }}>
+              <RefreshCw size={15} /> تلاش دوباره
+            </button>
+          </span>
+        </div>
+      )}
 
       <div className="cyrus-stage-top">
         {story ? (

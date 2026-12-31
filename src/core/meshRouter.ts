@@ -13,6 +13,7 @@
  *   [14]    nextHop       (last byte of preferred next-hop node ID, 0 = flood)
  *   [15]    relayNode     (last byte of most recent relaying node ID)
  */
+import { chacha20poly1305 } from '@noble/ciphers/chacha.js';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import {
@@ -221,6 +222,7 @@ export class MeshFloodRouter {
   readonly myAddr: number;
   readonly myNodeId: string;
   private seen = new Map<string, number>(); // "sender:packetId" -> expiresAt
+  private pendingRebroadcasts = new Map<string, number>(); // "sender:packetId" -> sendAtMs
   private nodes = new Map<string, MeshNodeEntry>();
   private traces = new Map<string, TracerouteResult>();
   private maxSeen: number;
@@ -229,6 +231,7 @@ export class MeshFloodRouter {
   forwardedCount = 0;
   duplicatesSuppressed = 0;
   deliveredCount = 0;
+  rebroadcastsCancelled = 0;
 
   constructor(myNodeIdHex: string, options?: { maxSeen?: number; seenTtlMs?: number }) {
     this.myAddr = nodeIdToUint32(myNodeIdHex);
@@ -448,13 +451,65 @@ export class MeshFloodRouter {
     return [...this.traces.values()].sort((a, b) => (b.completedAt || b.startedAt) - (a.completedAt || a.startedAt)).slice(0, 12);
   }
 
+  /**
+   * Meshtastic-inspired managed flooding contention window backoff.
+   * Stronger/router nodes get shorter delays so they relay first; weaker nodes
+   * wait longer and suppress their own rebroadcast if they hear the relay.
+   */
+  computeManagedFloodBackoffMs(params: {
+    linkQualityScore: number;
+    hopLimit: number;
+    isRouter?: boolean;
+    jitter?: number; // deterministic 0..1 override for testing
+  }): number {
+    const score = Math.max(0, Math.min(100, params.linkQualityScore));
+    const jitter = params.jitter !== undefined
+      ? Math.max(0, Math.min(1, params.jitter))
+      : ((randomBytes(1)[0] ?? 128) / 255);
+    const baseWindowMs = params.isRouter ? 60 : 180;
+    const qualityFactor = (100 - score) * 2.2;
+    const hopFactor = Math.max(0, MESH_MAX_HOP_LIMIT - params.hopLimit) * 18;
+    return Math.round(baseWindowMs + qualityFactor + hopFactor + jitter * 120);
+  }
+
+  /** Schedules a deferred flood rebroadcast that can be cancelled if a neighbor relays first. */
+  scheduleRebroadcast(header: MeshPacketHeader, delayMs: number, now = Date.now()): void {
+    const key = this.dedupKey(header.senderId, header.packetId);
+    this.pendingRebroadcasts.set(key, now + Math.max(0, delayMs));
+  }
+
+  /** Cancels a pending rebroadcast when a neighbor's relay of the same packet is overheard. */
+  cancelRebroadcastIfRelayed(header: MeshPacketHeader): boolean {
+    if (!header.viaRelay || header.relayNode === (this.myAddr & 0xff)) return false;
+    const key = this.dedupKey(header.senderId, header.packetId);
+    if (this.pendingRebroadcasts.delete(key)) {
+      this.rebroadcastsCancelled += 1;
+      return true;
+    }
+    return false;
+  }
+
+  /** Returns packet keys whose contention window elapsed without being suppressed. */
+  drainDueRebroadcasts(now = Date.now()): string[] {
+    const due: string[] = [];
+    for (const [key, sendAt] of this.pendingRebroadcasts) {
+      if (sendAt <= now) {
+        due.push(key);
+        this.pendingRebroadcasts.delete(key);
+      }
+    }
+    return due;
+  }
+
   getStats() {
     return {
       myNodeId: this.myNodeId,
       knownNodes: this.nodes.size,
       seenCacheSize: this.seen.size,
+      pendingRebroadcasts: this.pendingRebroadcasts.size,
       forwardedCount: this.forwardedCount,
       duplicatesSuppressed: this.duplicatesSuppressed,
+      rebroadcastsCancelled: this.rebroadcastsCancelled,
       deliveredCount: this.deliveredCount,
     };
   }
@@ -759,6 +814,66 @@ export function unpadMeshPayload(padded: Uint8Array): Uint8Array | null {
   const len = view.getUint32(0, false);
   if (4 + len > padded.length) return null;
   return padded.slice(4, 4 + len);
+}
+
+// ---------------------------------------------------------------------------
+// Meshtastic-style Broadcast Channel PSK Encryption (ChaCha20-Poly1305)
+// AAD binds ONLY immutable header fields (destinationId, senderId, packetId,
+// channelHash) so intermediate hops can decrement hopLimit and update relayNode
+// without invalidating the authenticated ciphertext.
+// ---------------------------------------------------------------------------
+export function deriveChannelKey(pskOrPassphrase: string | Uint8Array): Uint8Array {
+  const raw = typeof pskOrPassphrase === 'string' ? utf8ToBytes(pskOrPassphrase) : pskOrPassphrase;
+  return sha256(concatBytes(utf8ToBytes('pasargad-mesh-channel-v1:'), raw));
+}
+
+function buildChannelNonce(senderId: number, packetId: number): Uint8Array {
+  const nonce = new Uint8Array(12);
+  const view = new DataView(nonce.buffer);
+  view.setUint32(0, 0x4d434831, false); // 'MCH1' domain separator
+  view.setUint32(4, senderId >>> 0, false);
+  view.setUint32(8, packetId >>> 0, false);
+  return nonce;
+}
+
+function buildImmutableChannelAad(header: MeshPacketHeader): Uint8Array {
+  const aad = new Uint8Array(13);
+  const view = new DataView(aad.buffer);
+  view.setUint32(0, header.destinationId >>> 0, false);
+  view.setUint32(4, header.senderId >>> 0, false);
+  view.setUint32(8, header.packetId >>> 0, false);
+  aad[12] = header.channelHash & 0xff;
+  return aad;
+}
+
+export function encryptChannelPayload(params: {
+  header: MeshPacketHeader;
+  plaintext: Uint8Array;
+  channelKey: Uint8Array;
+}): Uint8Array {
+  if (params.channelKey.length !== 32) {
+    throw new Error('Mesh channel key must be 32 bytes');
+  }
+  const nonce = buildChannelNonce(params.header.senderId, params.header.packetId);
+  const aad = buildImmutableChannelAad(params.header);
+  return chacha20poly1305(params.channelKey, nonce, aad).encrypt(params.plaintext);
+}
+
+export function decryptChannelPayload(params: {
+  header: MeshPacketHeader;
+  ciphertext: Uint8Array;
+  channelKey: Uint8Array;
+}): Uint8Array | null {
+  if (params.channelKey.length !== 32 || params.ciphertext.length < 16) {
+    return null;
+  }
+  const nonce = buildChannelNonce(params.header.senderId, params.header.packetId);
+  const aad = buildImmutableChannelAad(params.header);
+  try {
+    return chacha20poly1305(params.channelKey, nonce, aad).decrypt(params.ciphertext);
+  } catch {
+    return null;
+  }
 }
 
 

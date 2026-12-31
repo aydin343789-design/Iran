@@ -30,6 +30,7 @@ import {
   CyrusNet,
   cyrusTopics,
   isCyrusNetTopic,
+  rawRecord,
   signModeration,
   type CyrusReport,
   type ModerationEvent,
@@ -45,6 +46,7 @@ import {
   cloudPublishChannelMessage,
   cloudListChannelMessages,
   cloudListReels,
+  cyrusCheckMediaReady,
   cyrusFetchMedia,
   cyrusListFeed,
   cyrusPublishEvent,
@@ -3258,16 +3260,67 @@ export function App() {
     return () => { cancelled = true; botPollRef.current = () => {}; window.clearInterval(timer); };
   }, [browserOnline, locked, state?.identity?.id, state?.settings?.botConfigs, state?.settings?.botToken]);
 
+  const cyrusBackfilledMediaRef = useRef(new Set<string>());
+  const cyrusBackfilledEventsRef = useRef(new Set<string>());
+  const cyrusBackfillInFlightRef = useRef(false);
+
   const syncCyrusPublicFeed = useCallback(async () => {
     if (!navigator.onLine) return;
+    // 1) Pull all public profiles, reels, 24h stories, follows, likes, comments
     const { records } = await cyrusListFeed(0, 300);
     if (records.length) {
       setCyrusRecords((prev) => mergeCyrusRecords(prev, records));
     }
-    const { url } = resolveCloud(stateRef.current?.settings || { cloudUrl: '', vapidKey: '' });
+    const cur = stateRef.current;
+    const { url } = resolveCloud(cur?.settings || { cloudUrl: '', vapidKey: '' });
     if (url && section === 'cyrus') {
       const workerReels = await cloudListReels(url, 50).catch(() => []);
       if (workerReels.length) setCyrusRecords((prev) => mergeCyrusRecords(prev, workerReels));
+    }
+
+    // 2) Automatically backfill MY existing local posts & media to our shared server
+    //    so videos created earlier/offline become playable for everyone else immediately.
+    const actor = cur?.identity;
+    const activeMesh = meshRef.current;
+    if (!actor || !activeMesh || cyrusBackfillInFlightRef.current) return;
+    const myPub = actor.ed25519Public;
+    const myLocalRecords = cyrusRecordsRef.current.filter((r) => r.issuer === myPub);
+    if (!myLocalRecords.length) return;
+
+    cyrusBackfillInFlightRef.current = true;
+    try {
+      const now = Date.now();
+      for (const rec of myLocalRecords) {
+        if (rec.event.type === 'post') {
+          if (rec.event.expiresAt <= now) continue;
+          const assetId = rec.event.asset.id;
+          if (!cyrusBackfilledMediaRef.current.has(assetId)) {
+            const ready = await cyrusCheckMediaReady(assetId).catch(() => false);
+            if (ready) {
+              cyrusBackfilledMediaRef.current.add(assetId);
+            } else {
+              const asset = await activeMesh.storage.get(assetId).catch(() => undefined);
+              if (asset) {
+                const ttlMs = Math.max(60_000, rec.event.expiresAt - now);
+                const ok = await cyrusUploadMedia(actor, rec.event.asset, asset, rec.event.mime, ttlMs).catch(() => false);
+                if (ok) cyrusBackfilledMediaRef.current.add(assetId);
+                else continue; // retry next cycle before announcing a post whose media isn't ready
+              }
+            }
+          }
+        }
+        if (!cyrusBackfilledEventsRef.current.has(rec.meshId)) {
+          try {
+            const wire = rawRecord(actor, { issuer: rec.issuer, event: rec.event });
+            const sent = await cyrusPublishEvent(wire).catch(() => false);
+            if (sent) cyrusBackfilledEventsRef.current.add(rec.meshId);
+          } catch {
+            // Skip malformed legacy event
+          }
+        }
+      }
+    } finally {
+      cyrusBackfillInFlightRef.current = false;
     }
   }, [section]);
 
@@ -3280,7 +3333,7 @@ export function App() {
       if (!cancelled) void syncCyrusPublicFeed();
     }, 15_000);
     return () => { cancelled = true; window.clearInterval(timer); };
-  }, [section, locked, state?.identity?.id, relayStatus.connected, state?.settings?.cloudUrl, syncCyrusPublicFeed]);
+  }, [section, locked, mesh, state?.identity?.id, relayStatus.connected, state?.settings?.cloudUrl, syncCyrusPublicFeed]);
 
   // Pull channel packets missed while MQTT was unavailable. Each packet is still
   // verified by ingest/verifyChannelPost before it can enter the local state.
@@ -3577,12 +3630,8 @@ export function App() {
       me === record.issuer ? cyrusRecordsRef.current.filter((r) => r.issuer === record.issuer) : [], [record]);
     setCyrusRecords((prev) => mergeCyrusRecords(prev, [record]));
     netRef.current?.publishRecord(record, myRecords);
-    // Persist EVERY signed Iranstagram event (profile, reel, story, like, follow, comment, remove)
-    // to our shared public feed so everyone sees all posts/stories/followers/likes/comments.
-    const wirePromise = item.body.text().catch(() => '');
-    void wirePromise.then((wire) => {
-      if (wire) void cyrusPublishEvent(wire).catch(() => false);
-    });
+
+    const wire = await item.body.text().catch(() => '');
     if (record.event.type === 'post') {
       const post = record.event;
       netRef.current?.registerAsset(post.asset, post.mime);
@@ -3593,9 +3642,14 @@ export function App() {
         const actor = cur.identity;
         const asset = await mesh.storage.get(post.asset.id).catch(() => undefined);
         if (asset) {
-          // Upload encrypted BOTH reels AND 24h stories to our server so everyone can watch them
+          // Upload encrypted BOTH reels AND 24h stories FIRST so viewers never hit a 404
           const ttlMs = Math.max(60_000, post.expiresAt - Date.now());
-          void cyrusUploadMedia(actor, post.asset, asset, post.mime, ttlMs).catch(() => false);
+          const uploadedLocal = await cyrusUploadMedia(actor, post.asset, asset, post.mime, ttlMs).catch(() => false);
+          if (uploadedLocal) cyrusBackfilledMediaRef.current.add(post.asset.id);
+          if (wire) {
+            const published = await cyrusPublishEvent(wire).catch(() => false);
+            if (published) cyrusBackfilledEventsRef.current.add(record.meshId);
+          }
           // Best-effort backup mirror on configured external cloud worker for reels
           if (post.format === 'reel' && url && cur.settings.cloudUploadReels !== false) {
             void cloudUploadAsset(url, actor, post.asset, asset, post.mime)
@@ -3605,8 +3659,19 @@ export function App() {
               })
               .catch(() => false);
           }
+        } else if (wire) {
+          void cyrusPublishEvent(wire).catch(() => false);
         }
+      } else if (wire) {
+        void cyrusPublishEvent(wire).catch(() => false);
       }
+      return;
+    }
+
+    // Persist ALL other signed Iranstagram events (profile, like, follow, comment, remove)
+    if (wire) {
+      const sent = await cyrusPublishEvent(wire).catch(() => false);
+      if (sent) cyrusBackfilledEventsRef.current.add(record.meshId);
     }
   };
 

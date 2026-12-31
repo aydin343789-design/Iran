@@ -32,6 +32,10 @@ export const BTP_FLAG_FINAL = 0x01;
 export const BTP_FLAG_KEEPALIVE = 0x02;
 export const BTP_FLAG_ROTATE = 0x04;
 
+/** Bounded epoch window prevents CPU-DoS key derivation and stale-epoch replay. */
+export const BTP_MAX_PAST_EPOCHS = 2;
+export const BTP_MAX_FUTURE_EPOCHS = 8;
+
 const INFO_ROOT = utf8ToBytes('pasargad.btp/v1/ROOT_KEY');
 const INFO_INIT_TX = utf8ToBytes('pasargad.btp/v1/INITIATOR_STREAM_KEY');
 const INFO_RESP_TX = utf8ToBytes('pasargad.btp/v1/RESPONDER_STREAM_KEY');
@@ -54,10 +58,12 @@ function buildNonce(epoch: number, seq: number): Uint8Array {
 
 export interface BtpSessionStats {
   epoch: number;
+  rxMaxEpoch: number;
   txFrames: number;
   rxFrames: number;
   droppedTampered: number;
   droppedReplayed: number;
+  droppedOutOfWindow: number;
   rotations: number;
   keyFingerprint: string;
 }
@@ -66,6 +72,9 @@ export interface BtpDecodedFrame {
   epoch: number;
   seq: number;
   flags: number;
+  isKeepalive: boolean;
+  rotateRequested: boolean;
+  epochAdvanced: boolean;
   payload: Uint8Array;
   wireLength: number;
 }
@@ -79,6 +88,7 @@ export class BtpStreamSession {
   private txKey: Uint8Array;
   private rxKey: Uint8Array;
   private epoch: number;
+  private rxMaxEpoch: number;
   private txSeq = 0;
   private seenRx = new Set<string>();
   private rotateEveryFrames: number;
@@ -87,6 +97,7 @@ export class BtpStreamSession {
   private rxFrames = 0;
   private droppedTampered = 0;
   private droppedReplayed = 0;
+  private droppedOutOfWindow = 0;
   private rotations = 0;
 
   constructor(params: {
@@ -102,6 +113,7 @@ export class BtpStreamSession {
     this.txBaseKey = params.isInitiator ? initTx : respTx;
     this.rxBaseKey = params.isInitiator ? respTx : initTx;
     this.epoch = params.initialEpoch ?? 1;
+    this.rxMaxEpoch = this.epoch;
     this.rotateEveryFrames = Math.max(4, params.rotateEveryFrames ?? 64);
 
     this.txKey = deriveEpochKey(this.txBaseKey, this.epoch);
@@ -138,6 +150,11 @@ export class BtpStreamSession {
     return this.epoch;
   }
 
+  /** Emits an encrypted, bucket-padded keepalive frame (Briar BTP liveness probe). */
+  encodeKeepalive(padToBucket = true): Uint8Array {
+    return this.encodeFrame(new Uint8Array(0), BTP_FLAG_KEEPALIVE | BTP_FLAG_FINAL, padToBucket);
+  }
+
   /**
    * Encrypts a single frame (<= 1,024 bytes total on the wire).
    * Applies optional fixed-bucket padding to reduce packet-size metadata leakage.
@@ -146,8 +163,10 @@ export class BtpStreamSession {
     if (payload.length > BTP_MAX_PAYLOAD_BYTES) {
       throw new Error(`BTP frame payload exceeds ${BTP_MAX_PAYLOAD_BYTES} bytes`);
     }
+    let effectiveFlags = flags;
     if (this.txSeq > 0 && this.txSeq % this.rotateEveryFrames === 0) {
       this.rotateKey();
+      effectiveFlags |= BTP_FLAG_ROTATE;
     }
 
     let padLen = 0;
@@ -168,7 +187,7 @@ export class BtpStreamSession {
     header[1] = BTP_MAGIC_1;
     view.setUint32(2, this.epoch >>> 0, false);
     view.setUint32(6, seq >>> 0, false);
-    header[10] = flags & 0xff;
+    header[10] = effectiveFlags & 0xff;
     view.setUint16(11, payload.length, false);
     header[13] = padLen & 0xff;
 
@@ -197,8 +216,8 @@ export class BtpStreamSession {
   }
 
   /**
-   * Verifies, checks replay window, and decrypts a single BTP frame.
-   * Returns null if invalid, tampered, oversized, or replayed.
+   * Verifies bounded epoch window, checks replay cache, and decrypts a single BTP frame.
+   * Returns null if invalid, tampered, oversized, out-of-window, or replayed.
    */
   decodeFrame(wire: Uint8Array): BtpDecodedFrame | null {
     if (wire.length < BTP_HEADER_BYTES + BTP_TAG_BYTES || wire.length > BTP_MAX_FRAME_BYTES) {
@@ -216,14 +235,22 @@ export class BtpStreamSession {
     const plainLen = view.getUint16(11, false);
     const padLen = wire[13];
 
+    // Enforce bounded epoch acceptance window before deriving any HKDF key (DoS guard)
+    if (
+      epoch + BTP_MAX_PAST_EPOCHS < this.rxMaxEpoch ||
+      epoch > this.rxMaxEpoch + BTP_MAX_FUTURE_EPOCHS
+    ) {
+      this.droppedOutOfWindow += 1;
+      return null;
+    }
+
     const replayKey = `${epoch}:${seq}`;
     if (this.seenRx.has(replayKey)) {
       this.droppedReplayed += 1;
       return null;
     }
 
-    // Derive matching epoch RX key without accepting stale epochs far behind
-    const key = epoch === this.epoch ? this.rxKey : deriveEpochKey(this.rxBaseKey, epoch);
+    const key = epoch === this.rxMaxEpoch ? this.rxKey : deriveEpochKey(this.rxBaseKey, epoch);
     const header = wire.subarray(0, BTP_HEADER_BYTES);
     const ct = wire.subarray(BTP_HEADER_BYTES);
     const nonce = buildNonce(epoch, seq);
@@ -235,9 +262,25 @@ export class BtpStreamSession {
         this.droppedTampered += 1;
         return null;
       }
-      if (key !== this.rxKey) key.fill(0);
+
+      let epochAdvanced = false;
+      if (epoch > this.rxMaxEpoch) {
+        this.rxKey.fill(0);
+        this.rxKey = key;
+        this.rxMaxEpoch = epoch;
+        epochAdvanced = true;
+        // Evict replay entries strictly below the active acceptance window
+        const minAllowed = Math.max(0, this.rxMaxEpoch - BTP_MAX_PAST_EPOCHS);
+        for (const entry of this.seenRx) {
+          const colonIdx = entry.indexOf(':');
+          const entryEpoch = colonIdx > 0 ? Number(entry.slice(0, colonIdx)) : 0;
+          if (entryEpoch < minAllowed) this.seenRx.delete(entry);
+        }
+      } else if (key !== this.rxKey) {
+        key.fill(0);
+      }
+
       this.seenRx.add(replayKey);
-      // Bound replay cache size cleanly
       if (this.seenRx.size > 4096) {
         const first = this.seenRx.values().next().value;
         if (first) this.seenRx.delete(first);
@@ -247,6 +290,9 @@ export class BtpStreamSession {
         epoch,
         seq,
         flags,
+        isKeepalive: (flags & BTP_FLAG_KEEPALIVE) !== 0,
+        rotateRequested: (flags & BTP_FLAG_ROTATE) !== 0,
+        epochAdvanced,
         payload: decrypted.subarray(0, plainLen),
         wireLength: wire.length,
       };
@@ -257,12 +303,13 @@ export class BtpStreamSession {
     }
   }
 
-  /** Decodes and reassembles an ordered list of BTP frames. */
+  /** Decodes and reassembles an ordered list of BTP frames (skipping keepalives). */
   decodeStream(frames: Uint8Array[]): Uint8Array | null {
     const parts: Uint8Array[] = [];
     for (const f of frames) {
       const decoded = this.decodeFrame(f);
       if (!decoded) return null;
+      if (decoded.isKeepalive) continue;
       parts.push(decoded.payload);
       if ((decoded.flags & BTP_FLAG_FINAL) !== 0) {
         return concatBytes(...parts);
@@ -284,10 +331,12 @@ export class BtpStreamSession {
     const fp = bytesToHex(sha256(concatBytes(this.txKey, this.rxKey)), 6);
     return {
       epoch: this.epoch,
+      rxMaxEpoch: this.rxMaxEpoch,
       txFrames: this.txFrames,
       rxFrames: this.rxFrames,
       droppedTampered: this.droppedTampered,
       droppedReplayed: this.droppedReplayed,
+      droppedOutOfWindow: this.droppedOutOfWindow,
       rotations: this.rotations,
       keyFingerprint: fp,
     };
