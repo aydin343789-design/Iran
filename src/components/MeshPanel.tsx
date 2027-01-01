@@ -43,7 +43,9 @@ import {
   type MissedOfflineAlert,
 } from '../core/notifications';
 import type { ContactCard } from '../core/types';
+import { carriedFrameCount } from '../core/meshCarry';
 import { Avatar } from './Avatar';
+import { NearbyRadar } from './NearbyRadar';
 
 type MeshTab = 'pair' | 'router' | 'dtn' | 'nostr' | 'alerts';
 
@@ -289,6 +291,28 @@ export function MeshPanel({
 
           {tab === 'pair' && (
             <>
+              <NearbyRadar
+                compact
+                lifecycle={
+                  bluetoothStatus?.connecting
+                    ? 'starting'
+                    : bluetoothStatus?.connected || connected.length > 0 || Boolean(localRelay?.localDtnCount)
+                      ? 'scanning'
+                      : only
+                        ? 'scanning'
+                        : 'idle'
+                }
+                discovered={connected.length + (bluetoothStatus?.connected ? 1 : 0)}
+                connected={connected.length + (bluetoothStatus?.connected ? 1 : 0)}
+                authenticated={connected.length}
+                waiting={localRelay?.localDtnCount || 0}
+                readiness={null}
+                outbox={[]}
+                carriedCount={carriedFrameCount()}
+                offlineMode={only}
+                onRetry={onConnectBluetooth}
+                onFlushOutbox={onSyncDtn}
+              />
               {/* Real Bluetooth LE GATT direct offline pairing */}
               <div
                 className="p-3 rounded-2xl border space-y-2 text-xs"

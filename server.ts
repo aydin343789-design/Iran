@@ -27,6 +27,7 @@ import {
   fetchInstagramConversations,
   fetchInstagramMediaFeed,
   fetchInstagramProfile,
+  fetchInstagramPublicPostEmbed,
   fetchInstagramRssFeed,
   fetchInstagramStories,
   fetchSafePublicMedia,
@@ -514,6 +515,31 @@ async function startServer() {
     }
     return res.json(result);
   });
+
+  // Pasar-Guard 1.9.0-membership compatible privacy-preserving counter routes
+  app.get('/api/v1/channel/count', (req, res) => {
+    const ids = String(req.query.ids || '').split(',').filter(Boolean);
+    if (!ids.length || ids.length > 50 || !ids.every((t) => /^[A-Za-z0-9_-]{32}$/.test(t))) {
+      return res.status(400).json({ ok: false, error: 'bad_targets' });
+    }
+    res.json({ ok: true, counts: relayDb.getMembershipCounts(ids) });
+  });
+
+  for (const op of ['subscribe', 'unsubscribe'] as const) {
+    app.post(`/api/v1/channel/${op}`, (req, res) => {
+      const body = req.body as { pub?: string; ts?: number; sig?: string; targets?: string[] } | null;
+      if (!body) return res.status(400).json({ ok: false, error: 'bad_request' });
+      const result = relayDb.recordMembershipOp({
+        op,
+        pub: String(body.pub || ''),
+        ts: Number(body.ts),
+        sig: String(body.sig || ''),
+        targets: Array.isArray(body.targets) ? body.targets : [],
+      });
+      if (!result.ok) return res.status(result.status).json({ ok: false, error: result.error });
+      return res.json(result);
+    });
+  }
 
   // -------------------------------------------------------------------------
   // Public Iranstagram (Cyrus) Feed & Encrypted Media Cache
@@ -1118,6 +1144,18 @@ async function startServer() {
     if (!result.ok) return res.status(result.status).json(result);
     res.setHeader('Cache-Control', 'private, max-age=120');
     res.json({ ok: true, feedTitle: result.feedTitle, items: result.items });
+  });
+
+  // Single public Instagram post/reel lookup via embed HTML (ported from Pasar-Guard 3936949)
+  app.get('/api/v1/instagram/public/post', async (req, res) => {
+    const target = String(req.query.url || req.query.code || '').trim();
+    if (!target || target.length > 512) {
+      return res.status(400).json({ ok: false, error: 'invalid_post', message: 'لینک پست یا ریل اینستاگرام معتبر نیست.' });
+    }
+    const result = await fetchInstagramPublicPostEmbed(target);
+    if (!result.ok) return res.status(result.status).json(result);
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.json({ ok: true, fetchedAt: Date.now(), post: result.post });
   });
 
   // SSRF-safe proxy for RSS / Atom / JSON Feed images & videos so they play without a VPN

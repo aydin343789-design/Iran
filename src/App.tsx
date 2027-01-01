@@ -132,7 +132,9 @@ import { UpdateNotice, type AppUpdateInfo } from './components/UpdateNotice';
 import { ConnectPanel } from './components/ConnectPanel';
 import { TelegramRoutesPanel } from './components/TelegramRoutesPanel';
 import { HelpContactModal } from './components/HelpContactModal';
-import { avatarRelayUrl, avatarToDataUrl, connectAddChannel, connectListSnapshot, connectRefreshChannel, detectConnectWorkerVersion, localConnectOrigin, resolveChannelAvatars, type ConnectChannel, type ConnectPostsByChannel } from './core/connect';
+import { avatarRelayUrl, avatarToDataUrl, connectAddChannel, connectListSnapshot, connectRefreshChannel, detectConnectWorkerVersion, localConnectOrigin, resolveChannelAvatars, type ConnectChannel, type ConnectPost, type ConnectPostsByChannel } from './core/connect';
+import { prefetchConnectFeeds } from './core/feedPrefetch';
+import { fetchMembershipCounts, flushMembershipQueue, isMembershipChat, membershipTarget, queueMembership, withCount } from './core/membership';
 import {
   channelsFromState,
   connectChatId,
@@ -837,7 +839,64 @@ export function App() {
         if (!cancelled) applyConnectSnapshot(snapshot.channels, snapshot.posts);
       })
       .catch(() => {});
-    return () => { cancelled = true; };
+
+    // Silently prefetch followed Telegram channels & small photos into the 50 MB offline cache
+    const signal = { cancelled: false };
+    const followedChannels = channelsFromState(current);
+    if (followedChannels.length > 0 && current.identity) {
+      void prefetchConnectFeeds({
+        url,
+        identity: current.identity,
+        channels: followedChannels,
+        signal,
+        onChannel: (channel: ConnectChannel, posts: ConnectPost[]) => {
+          if (signal.cancelled || !posts.length) return;
+          setState((prev) => {
+            if (!prev) return prev;
+            const merged = mergeConnectPosts(prev, channel, posts);
+            if (!merged.added) return prev;
+            stateRef.current = merged.state;
+            return merged.state;
+          });
+        },
+      }).catch(() => {});
+    }
+
+    // Flush queued offline membership ops & refresh deduplicated subscriber counts
+    const ownChats = (current.chats || []).filter((c) => isMembershipChat(c));
+    if (ownChats.length > 0 && current.identity) {
+      const targetEntries = ownChats.map((c) => ({ chatId: c.id, target: membershipTarget(c) }));
+      const uniqueTargets = [...new Set(targetEntries.map((e) => e.target))];
+      void flushMembershipQueue(url, current.identity)
+        .then(() => fetchMembershipCounts(url, uniqueTargets))
+        .then((counts) => {
+          if (cancelled || !Object.keys(counts).length) return;
+          setState((prev) => {
+            if (!prev) return prev;
+            let changed = false;
+            const chats = prev.chats.map((c) => {
+              if (!isMembershipChat(c)) return c;
+              const target = membershipTarget(c);
+              const count = counts[target];
+              if (typeof count !== 'number' || count <= 0) return c;
+              const prevCount = c.kind === 'group' ? c.memberCount : c.estimatedSubscribers;
+              if (prevCount === count) return c;
+              changed = true;
+              return withCount(c, count);
+            });
+            if (!changed) return prev;
+            const next = { ...prev, chats };
+            stateRef.current = next;
+            return next;
+          });
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      cancelled = true;
+      signal.cancelled = true;
+    };
   }, [applyConnectSnapshot, hydrateAvatars, browserOnline, locked, state?.identity?.id, state?.settings?.cloudUrl]);
 
   useEffect(() => {
@@ -3512,6 +3571,13 @@ export function App() {
     });
     const signed = signChannelSubscription(cur.identity, channelId, subscribe);
     relayRef.current?.publish(`gereh/v2/chsub/${channelId}/${myPub}`, JSON.stringify(signed), true);
+    if (isMembershipChat(chat)) {
+      queueMembership(membershipTarget(chat), subscribe ? 'subscribe' : 'unsubscribe');
+      const { url } = resolveCloud(cur.settings || { cloudUrl: '', vapidKey: '' });
+      if (url && navigator.onLine) {
+        void flushMembershipQueue(url, cur.identity).catch(() => {});
+      }
+    }
     void submitChannelSubscriptionRemote(cur.identity, channelId, subscribe).then((res) => {
       if (res.ok && typeof res.count === 'number') {
         setState((prev) => {

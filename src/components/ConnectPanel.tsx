@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, CheckCircle2, Globe2, LoaderCircle, Plus, Radio, RefreshCw, Search, ShieldCheck, XCircle } from 'lucide-react';
 import {
   connectAddChannel,
@@ -46,6 +46,8 @@ export function ConnectPanel({ identity, settings, notify, onSnapshot, onChannel
   const [routes, setRoutes] = useState<ConnectRouteProbe[]>([]);
   const [channelQuery, setChannelQuery] = useState('');
   const [error, setError] = useState('');
+  const onSnapshotRef = useRef(onSnapshot);
+  onSnapshotRef.current = onSnapshot;
 
   const refresh = useCallback(async () => {
     if (!cloud) {
@@ -59,13 +61,15 @@ export function ConnectPanel({ identity, settings, notify, onSnapshot, onChannel
       setStatus(snapshot.status);
       setWorkerOutdated(Boolean(snapshot.workerOutdated));
       setWorkerVersion(snapshot.workerVersion || '');
-      onSnapshot(snapshot.channels, snapshot.posts);
+      if (snapshot.channels.length) {
+        onSnapshotRef.current(snapshot.channels, snapshot.posts);
+      }
     } catch (e) {
       setError((e as Error).message || 'اتصال به Connect ممکن نشد.');
     } finally {
       setLoading(false);
     }
-  }, [cloud, onSnapshot]);
+  }, [cloud]);
 
   useEffect(() => {
     let active = true;

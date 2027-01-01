@@ -58,6 +58,8 @@ import type {
   TransportConfig,
 } from '../core/types';
 import { Avatar } from './Avatar';
+import { chatAvatarSrc } from '../core/chatAvatars';
+import { FeedCacheBadge } from './FeedCacheBadge';
 import { VoicePlayer } from './VoicePlayer';
 import {
   TelegramAlbum,
@@ -709,7 +711,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           <Avatar
             name={chat.title}
             color={chat.avatarColor}
-            src={chat.avatarUrl}
+            src={chatAvatarSrc(chat)}
             fallbackSrc={chat.fallbackAvatarUrl}
             kind={chat.kind}
             size="sm"
@@ -767,6 +769,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             >
               {headerSubtitle()}
             </p>
+            {chat.connectChannelId && <FeedCacheBadge channelId={chat.connectChannelId} online={transport.online} />}
           </div>
         </button>
 

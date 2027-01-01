@@ -81,6 +81,13 @@ export interface NativeRadioPermissions {
   sdk: number;
 }
 
+export interface NativeMeshReadiness {
+  bluetoothEnabled: boolean;
+  wifiEnabled: boolean;
+  locationEnabled: boolean;
+  permissionsGranted: boolean;
+}
+
 export interface NativeDownloadSource { url: string; method?: string; headers?: Record<string, string>; body?: string }
 export interface NativeSavedFile { path: string; uri?: string; mimeType?: string }
 

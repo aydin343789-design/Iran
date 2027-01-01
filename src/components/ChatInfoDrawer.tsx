@@ -34,6 +34,8 @@ import type {
   LocalIdentity,
 } from '../core/types';
 import { Avatar } from './Avatar';
+import { chatAvatarSrc } from '../core/chatAvatars';
+import { memberCountLabel } from '../core/membership';
 import { AvatarPicker } from './AvatarPicker';
 
 interface ChatInfoDrawerProps {
@@ -230,7 +232,7 @@ export const ChatInfoDrawer: React.FC<ChatInfoDrawerProps> = ({
               onNotify={onNotify}
             />
           ) : (
-            <Avatar name={chat.title} color={chat.avatarColor} src={chat.avatarUrl} fallbackSrc={chat.fallbackAvatarUrl} kind={chat.kind} size="xl" />
+            <Avatar name={chat.title} color={chat.avatarColor} src={chatAvatarSrc(chat)} fallbackSrc={chat.fallbackAvatarUrl} kind={chat.kind} size="xl" />
           )}
 
           <div className="flex items-center gap-1.5 mt-3">
@@ -296,6 +298,12 @@ export const ChatInfoDrawer: React.FC<ChatInfoDrawerProps> = ({
                   : chat.kind === 'channel'
                     ? 'مشترک'
                     : 'عضو'}
+            </span>
+          )}
+
+          {(chat.kind === 'channel' || chat.kind === 'group') && !chat.connectChannelId && (
+            <span className="mt-1 text-xs tabular-nums" style={{ color: 'var(--tg-text-secondary)' }}>
+              {memberCountLabel(chat)}
             </span>
           )}
 

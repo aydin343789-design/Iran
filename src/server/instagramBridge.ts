@@ -575,3 +575,119 @@ export async function fetchSafePublicMedia(
   }
   return { errorStatus: 502, errorCode: 'too_many_redirects' };
 }
+
+const IG_SHORTCODE_RE = /^[A-Za-z0-9_-]{5,64}$/;
+const IG_EMBED_UA = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+
+function igEmbedMediaProxy(raw: string | undefined): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  try {
+    const u = new URL(raw);
+    const host = u.hostname.toLowerCase();
+    if (u.protocol !== 'https:' || !(host.endsWith('.cdninstagram.com') || host.endsWith('.fbcdn.net'))) {
+      return undefined;
+    }
+    return `/api/v1/instagram/media?url=${encodeURIComponent(u.toString())}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function unescapeJsonLiteral(value: string): string {
+  try {
+    return JSON.parse(`"${value}"`) as string;
+  } catch {
+    return value.replace(/\\\//g, '/').replace(/\\u0026/g, '&');
+  }
+}
+
+export function igShortcodeFromInput(value: string): string | null {
+  const raw = String(value || '').trim();
+  const fromUrl = /instagram\.com\/(?:[A-Za-z0-9._]+\/)?(?:p|reel|reels|tv)\/([A-Za-z0-9_-]{5,64})/i.exec(raw)?.[1];
+  const code = fromUrl || raw;
+  return IG_SHORTCODE_RE.test(code) ? code : null;
+}
+
+/**
+ * Fetch a single public Instagram post/reel via its public embed page
+ * (ported from Pasar-Guard commit 3936949). Proxies CDN media through
+ * /api/v1/instagram/media so images and videos load without a VPN.
+ */
+export async function fetchInstagramPublicPostEmbed(input: string): Promise<
+  | {
+      ok: true;
+      post: {
+        code: string;
+        link: string;
+        author?: string;
+        caption: string;
+        isVideo: boolean;
+        videoFound: boolean;
+        items: Array<{ type: 'video' | 'image'; url?: string; poster?: string }>;
+      };
+    }
+  | IgErrorResult
+> {
+  const code = igShortcodeFromInput(input);
+  if (!code) {
+    return { ok: false, status: 400, code: 'invalid_post', message: 'لینک پست یا ریل اینستاگرام معتبر نیست.' };
+  }
+  try {
+    const response = await fetch(`https://www.instagram.com/p/${encodeURIComponent(code)}/embed/captioned/`, {
+      headers: {
+        'User-Agent': IG_EMBED_UA,
+        Accept: 'text/html,application/xhtml+xml',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (response.status >= 300 && response.status < 400) {
+      return { ok: false, status: 502, code: 'embed_redirect_login', message: 'اینستاگرام این پست را به صفحهٔ ورود هدایت کرد.' };
+    }
+    if (!response.ok) {
+      return { ok: false, status: 502, code: `embed_http_${response.status}`, message: 'پست عمومی اینستاگرام فعلاً در دسترس نیست.' };
+    }
+    const html = await response.text();
+    const videos = [...html.matchAll(/\\?"video_url\\?"\s*:\s*\\?"((?:[^"\\]|\\.)+?)\\?"/g)].map((m) =>
+      unescapeJsonLiteral(m[1].replace(/\\\\/g, '\\'))
+    );
+    const images = [...html.matchAll(/\\?"display_url\\?"\s*:\s*\\?"((?:[^"\\]|\\.)+?)\\?"/g)].map((m) =>
+      unescapeJsonLiteral(m[1].replace(/\\\\/g, '\\'))
+    );
+    const imgTag = /class="EmbeddedMediaImage"[^>]*src="([^"]+)"/i.exec(html)?.[1];
+    const posterRaw = images[0] || (imgTag ? stripTags(imgTag) : undefined);
+    const poster = igEmbedMediaProxy(posterRaw);
+    const captionRaw = /class="Caption"[^>]*>([\s\S]*?)<div class="CaptionComments"/i.exec(html)?.[1];
+    const authorRaw = /class="UsernameText"[^>]*>([^<]+)</i.exec(html)?.[1];
+    const items: Array<{ type: 'video' | 'image'; url?: string; poster?: string }> = [];
+    const seen = new Set<string>();
+    for (const v of videos) {
+      const proxied = igEmbedMediaProxy(v);
+      if (proxied && !seen.has(proxied)) {
+        seen.add(proxied);
+        items.push({ type: 'video', url: proxied, poster });
+      }
+    }
+    if (!items.length && poster) {
+      items.push({ type: 'image', url: poster, poster });
+    }
+    if (!items.length) {
+      return { ok: false, status: 422, code: 'embed_no_media', message: 'رسانهٔ قابل پخش در این پست عمومی پیدا نشد.' };
+    }
+    return {
+      ok: true,
+      post: {
+        code,
+        link: `https://www.instagram.com/p/${code}/`,
+        author: authorRaw ? stripTags(authorRaw).trim() : undefined,
+        caption: captionRaw ? stripTags(captionRaw.replace(/<br\s*\/?>/gi, '\n')).trim().slice(0, 4000) : '',
+        isVideo: items.some((it) => it.type === 'video'),
+        videoFound: videos.length > 0,
+        items,
+      },
+    };
+  } catch {
+    return { ok: false, status: 502, code: 'embed_unreachable', message: 'اتصال به صفحهٔ عمومی اینستاگرام ناموفق بود.' };
+  }
+}

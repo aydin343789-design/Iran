@@ -24,6 +24,7 @@ import { formatChatListTimeFa, toFaDigits } from '../core/encoding';
 import { cleanTelegramText } from '../core/telegramFormat';
 import type { Chat, ChatFolder, ChatMessage, Contact, TransportConfig } from '../core/types';
 import { Avatar } from './Avatar';
+import { chatAvatarSrc } from '../core/chatAvatars';
 
 interface SidebarProps {
   chats: Chat[];
@@ -363,7 +364,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <Avatar
                   name={chat.title}
                   color={chat.avatarColor}
-                  src={chat.avatarUrl}
+                  src={chatAvatarSrc(chat)}
                   fallbackSrc={chat.fallbackAvatarUrl}
                   kind={chat.kind}
                   size={compact ? 'sm' : 'md'}

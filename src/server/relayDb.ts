@@ -485,6 +485,15 @@ export class PersistentRelayDb {
         expires_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_cyrus_media_exp ON cyrus_media(expires_at);
+
+      CREATE TABLE IF NOT EXISTS chat_members (
+        target TEXT NOT NULL,
+        member TEXT NOT NULL,
+        active INTEGER NOT NULL,
+        ts INTEGER NOT NULL,
+        PRIMARY KEY (target, member)
+      );
+      CREATE INDEX IF NOT EXISTS chat_members_target_active ON chat_members (target, active);
     `);
 
     // Safe migration for pre-existing databases created before owner_token_hash / recipient_pubkey existed
@@ -1188,6 +1197,60 @@ export class PersistentRelayDb {
       | { id: string; ownerPub: string; mime: string; size: number; total: number; expiresAt: number }
       | undefined;
     return row || null;
+  }
+
+  getMembershipCounts(targets: string[]): Record<string, number> {
+    const valid = [...new Set(targets.filter((t) => /^[A-Za-z0-9_-]{32}$/.test(t)))].slice(0, 50);
+    const counts: Record<string, number> = Object.fromEntries(valid.map((t) => [t, 0]));
+    if (!valid.length) return counts;
+    const marks = valid.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(`SELECT target, COUNT(*) AS n FROM chat_members WHERE active = 1 AND target IN (${marks}) GROUP BY target`)
+      .all(...valid) as Array<{ target: string; n: number }>;
+    for (const row of rows) counts[row.target] = Number(row.n) || 0;
+    return counts;
+  }
+
+  recordMembershipOp(params: {
+    op: 'subscribe' | 'unsubscribe';
+    pub: string;
+    ts: number;
+    sig: string;
+    targets: string[];
+    now?: number;
+  }): { ok: true; counts: Record<string, number> } | { ok: false; status: number; error: string } {
+    const now = params.now ?? Date.now();
+    const { op, pub, ts, sig } = params;
+    if (!Array.isArray(params.targets) || params.targets.length < 1 || params.targets.length > 50) {
+      return { ok: false, status: 400, error: 'bad_targets' };
+    }
+    const targets = params.targets.map((t) => String(t || ''));
+    if (!targets.every((t) => /^[A-Za-z0-9_-]{32}$/.test(t))) {
+      return { ok: false, status: 400, error: 'bad_targets' };
+    }
+    if (!CYRUS_PUBLIC_KEY_RE.test(pub) || !Number.isSafeInteger(ts) || Math.abs(now - ts) > 10 * 60_000 || !sig) {
+      return { ok: false, status: 401, error: 'unauthorized' };
+    }
+    try {
+      const signed = utf8ToBytes(`pasargad-membership-v1:${JSON.stringify([op, targets, ts])}`);
+      if (!ed25519.verify(base64UrlToBytes(sig), signed, base64UrlToBytes(pub))) {
+        return { ok: false, status: 401, error: 'unauthorized' };
+      }
+    } catch {
+      return { ok: false, status: 401, error: 'unauthorized' };
+    }
+    const unique = [...new Set(targets)];
+    const active = op === 'subscribe' ? 1 : 0;
+    const stmt = this.db.prepare(
+      `INSERT INTO chat_members (target, member, active, ts) VALUES (?, ?, ?, ?)
+       ON CONFLICT(target, member) DO UPDATE SET active = excluded.active, ts = excluded.ts
+       WHERE excluded.ts > chat_members.ts`
+    );
+    for (const target of unique) {
+      const member = bytesToHex(sha256(utf8ToBytes(`pasargad-member-v1:${target}:${pub}`)));
+      stmt.run(target, member, active, ts);
+    }
+    return { ok: true, counts: this.getMembershipCounts(unique) };
   }
 
   close() {
